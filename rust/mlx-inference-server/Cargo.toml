@@ -10,7 +10,7 @@ publish = false
 async-trait = "=0.1.92"
 axum = "=0.8.9"
 base64 = "=0.23.1"
-clap = { version = "=4.6.9", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 ipnet = "=2.12.2"
 jsonwebtoken = { version = "=12.0.0", features = ["aws_lc_rs"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
@@ -31,5 +31,5 @@ libc = "=0.2.191"
 
 [dev-dependencies]
 http-body-util = "=0.1.5"
-rand = "=0.10.3"
+rand = "=0.10.4"
 rsa = "=0.10.0"
