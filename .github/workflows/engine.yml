@@ -24,7 +24,7 @@ jobs:
     # 6 h; 300 min leaves room for a cold, uncached build.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       - name: Assert an Apple Silicon runner
         run: |
@@ -72,7 +72,7 @@ jobs:
           cat vendor/mlxcel/REVISION
 
       - name: Upload the engine + kernels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mlxcel-metal-${{ github.sha }}
           path: vendor/mlxcel/
