@@ -32,6 +32,31 @@ jobs:
           [ "$(uname -m)" = "arm64" ] || { echo "::error::need an arm64 macOS runner"; exit 1; }
           xcrun -f metal
 
+      # `xcrun -f metal` can resolve a stub while the compiler itself is absent:
+      # Xcode 26 splits the Metal toolchain into a downloadable component, and
+      # upstream's self-hosted nightly fails exactly this way ("xcrun cannot
+      # resolve the metal compiler"). Probe a real compile and install the
+      # component when the toolchain is missing, so the build never depends on
+      # the runner image having shipped it.
+      - name: Ensure the Metal compiler is usable
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/probe.metal" <<'METAL'
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void probe(device float *x [[buffer(0)]]) { x[0] = 1.0f; }
+          METAL
+          probe() {
+            xcrun -sdk macosx metal -c "$RUNNER_TEMP/probe.metal" -o "$RUNNER_TEMP/probe.air"
+          }
+          if probe; then
+            echo "Metal compiler OK: $(xcrun -f metal)"
+            exit 0
+          fi
+          echo "::warning::Metal compiler is not usable; downloading the Metal Toolchain component"
+          xcodebuild -downloadComponent MetalToolchain || true
+          probe
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 

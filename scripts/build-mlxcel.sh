@@ -10,7 +10,7 @@
 # script now checks out MLXCEL_REV and REFUSES to build if the revision lacks
 # the two fixes the estate depends on.
 #
-# Why this exact revision (ab45ac59c2, 2026-11-14):
+# Why this exact revision (v0.9.0, 45ee31712e, 2026-11-30):
 #   * it carries 5e3000e1f6 "start a Kokoro TTS server without a tokenizer file"
 #     — the `No tokenizer found` failure that filed issue #6. TTS works on both
 #     minis today only because the deployed build happens to postdate it.
@@ -20,6 +20,12 @@
 #     allocated the whole [B, heads, L, L] score matrix — 33.9 GB for a 26.6k
 #     prompt at 24 heads, past Metal's per-buffer cap. Upstream now gates it at
 #     runtime and exposes MLXCEL_ATTENTION_CHUNK_BUDGET_MB (256 MiB on Metal).
+#   * v0.9.0 adds #3090 last-row prefill logits (gpt-oss: 0.9–2.1 GB saved per
+#     2048-token chunk), #3098 causal-mode prefill for gpt-oss full/sliding
+#     layers (19.8k prompt 22.54→17.86 GB, 6.63→3.62 s, byte-identical), #3272
+#     on-device turbo4 dequant and #3062 sliding-window first-fill trimming.
+#     Bumped 2026-12-05 for the mini3 model/runtime review; roll back by
+#     restoring the previous rev and rebuilding.
 #
 # What is still local, and why: the prebuilt-metallib overlay. Upstream compiles
 # Metal kernels with `xcrun metal`, which needs full Xcode; a host with only the
@@ -45,7 +51,7 @@ OVERLAY_PATCH="${REPO_ROOT}/patches/mlxcel-pinned-local-metallib-overlay.patch"
 
 # Pinned upstream revision. Changing it is a reviewed decision, not an
 # incidental side effect of what is checked out locally.
-MLXCEL_REV="${MLXCEL_REV:-ab45ac59c2047c54da9140838bdfdd9e4f091500}"
+MLXCEL_REV="${MLXCEL_REV:-45ee31712e0a4065e322674a65b5ad16af192ae0}"
 
 [ -d "$SRC/.git" ] || {
   echo "mlxcel source clone not found at $SRC" >&2
