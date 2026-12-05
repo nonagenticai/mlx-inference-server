@@ -36,8 +36,10 @@ struct TestKeys {
 fn keys() -> &'static TestKeys {
     static KEYS: OnceLock<TestKeys> = OnceLock::new();
     KEYS.get_or_init(|| {
-        let mut rng = rand::thread_rng();
-        let private = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        // rand 0.10 renamed `thread_rng` to `rng`; rsa 0.10 renamed the
+        // deprecated `RsaPrivateKey` alias to `PrivateKey`.
+        let mut rng = rand::rng();
+        let private = rsa::PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
         let private_pem = private
             .to_pkcs8_pem(LineEnding::LF)
             .expect("encode private key")
