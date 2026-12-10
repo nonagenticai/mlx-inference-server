@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 use mlx_inference_server::worker::{
-    DeltaField, GenerateParams, GenerateRequest, GenerateStream, Worker, WorkerEvent,
+    DeltaField, GenerateParams, GenerateRequest, GenerateStream, Worker, WorkerEvent, WorkerStatus,
 };
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
@@ -55,8 +55,8 @@ async fn models(State(peer): State<Peer>) -> Json<Value> {
 async fn chat(State(peer): State<Peer>, Json(body): Json<Value>) -> Response {
     *peer.captured.lock().expect("captured") = Some(body);
     if let Some(chunks) = &peer.chunks {
-        let chunks = Arc::clone(chunks);
-        let stream = tokio_stream::iter(chunks.iter().cloned()).then(|chunk| async move {
+        let chunks: Vec<Vec<u8>> = chunks.as_ref().clone();
+        let stream = tokio_stream::iter(chunks).then(|chunk| async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
             Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(chunk))
         });
