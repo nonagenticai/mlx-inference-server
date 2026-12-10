@@ -134,6 +134,10 @@ pub struct MlxcelConfig {
     pub ready_timeout: Duration,
     /// Spawn the child; false connects to an externally managed sidecar.
     pub spawn: bool,
+    /// Gap between health probes once the engine is up. `0` disables monitoring.
+    pub health_interval: Duration,
+    /// Consecutive failed probes before the engine is declared down.
+    pub health_failures: u32,
 }
 
 impl MlxcelConfig {
@@ -187,6 +191,8 @@ impl MlxcelConfig {
             port: config.mlxcel_port,
             ready_timeout: config.mlxcel_ready_timeout,
             spawn: config.mlxcel_spawn,
+            health_interval: config.mlxcel_health_interval,
+            health_failures: config.mlxcel_health_failures,
         })
     }
 
@@ -206,7 +212,16 @@ impl MlxcelConfig {
             port: 0,
             ready_timeout: Duration::from_secs(1),
             spawn: false,
+            health_interval: Duration::from_millis(50),
+            health_failures: 2,
         }
+    }
+
+    /// Override the monitor cadence, for tests that need a fast probe loop.
+    pub fn with_health_monitor(mut self, interval: Duration, failures: u32) -> Self {
+        self.health_interval = interval;
+        self.health_failures = failures;
+        self
     }
 }
 
@@ -251,9 +266,11 @@ impl MlxcelWorker {
         });
         if worker.cfg.spawn {
             Self::spawn_supervisor(&worker);
-        } else {
-            worker.set_status(WorkerStatus::Up);
         }
+        // An externally managed engine is never assumed up: the monitor is what
+        // turns `Connecting` into `Up` once it actually answers, and what keeps
+        // asking afterwards.
+        Self::spawn_monitor(&worker);
         worker
     }
 
@@ -261,6 +278,38 @@ impl MlxcelWorker {
     /// exit does not orphan a process holding 20 GB of model memory.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.request_child_stop();
+    }
+
+    /// Stop the child and wait up to `timeout` for it to exit, then kill it.
+    ///
+    /// The engine drains live responses for 30 s on SIGTERM (its own default),
+    /// so this is the bound the front server gives it before SIGKILL.
+    pub async fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutdown();
+        if lock(&self.child_pid).is_none() {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if lock(&self.child_pid).is_none() {
+                tracing::info!("mlxcel sidecar stopped");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(pid) = *lock(&self.child_pid) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            tracing::error!(pid, "mlxcel sidecar did not exit in time; killed");
+        }
+    }
+
+    /// Ask the child to stop without setting the process-wide shutdown flag, so
+    /// the supervisor treats the exit as a crash and restarts it.
+    fn request_child_stop(&self) {
         if let Some(pid) = *lock(&self.child_pid) {
             #[cfg(unix)]
             unsafe {
@@ -397,6 +446,90 @@ impl MlxcelWorker {
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }
         });
+    }
+
+    /// Watch the engine's `/health` for the whole process lifetime.
+    ///
+    /// Before the first success this is what turns `Connecting` into `Up` for an
+    /// externally managed engine. After `Up` it is the only thing that notices an
+    /// engine which is still alive but no longer answering: the supervisor sees
+    /// only `child.wait()`, which a wedged process never returns.
+    ///
+    /// On the failure threshold the status becomes `Down` and, for a spawned
+    /// child, SIGTERM is sent so the supervisor's own exit path restarts it.
+    fn spawn_monitor(worker: &Arc<Self>) {
+        let weak: Weak<Self> = Arc::downgrade(worker);
+        tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            loop {
+                let Some(worker) = weak.upgrade() else {
+                    return;
+                };
+                if worker.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let was_up = worker.status().is_up();
+                match worker.ping().await {
+                    Ok(()) => {
+                        failures = 0;
+                        if !was_up && !worker.cfg.spawn {
+                            worker.set_status(WorkerStatus::Up);
+                            tracing::info!(
+                                port = worker.cfg.port,
+                                "mlxcel engine answered; marked up"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if was_up {
+                            failures += 1;
+                            if failures >= worker.cfg.health_failures {
+                                let reason = format!("health probe failed {failures} times: {err}");
+                                worker.set_status(WorkerStatus::Down {
+                                    since: SystemTime::now(),
+                                    reason: reason.clone(),
+                                });
+                                tracing::error!(
+                                    failures,
+                                    error = %err,
+                                    "mlxcel stopped answering health probes"
+                                );
+                                if worker.cfg.spawn {
+                                    worker.request_child_stop();
+                                }
+                                failures = 0;
+                            }
+                        }
+                    }
+                }
+
+                let up_now = worker.status().is_up();
+                let delay = if up_now {
+                    if worker.cfg.health_interval.is_zero() {
+                        return;
+                    }
+                    worker.cfg.health_interval
+                } else {
+                    // Reach an external engine quickly; for a spawned engine the
+                    // supervisor owns startup, and a cheap probe costs nothing.
+                    Duration::from_millis(250)
+                };
+                tokio::time::sleep(delay).await;
+            }
+        });
+    }
+
+    /// Wait for the engine to answer, or for `timeout`. Test helper; the real
+    /// readiness signal is [`WorkerStatus::Up`] via `/health/ready`.
+    pub async fn await_up(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.status().is_up() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.status().is_up()
     }
 
     fn spawn_child(&self) -> Result<Child, WorkerError> {
@@ -870,7 +1003,11 @@ async fn stream_response(
     let mut usage_from_engine: Option<Value> = None;
     let mut finish_reason = String::from("stop");
     let mut saw_done = false;
-    let mut buffer = String::new();
+    // Bytes, not `String`: a multibyte character can straddle two network
+    // chunks, and decoding each chunk independently would turn it into U+FFFD
+    // before the frame is complete. Only whole events are decoded.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut carry_cr = false;
     let mut bytes = response.bytes_stream();
 
     while let Some(chunk) = bytes.next().await {
@@ -884,12 +1021,44 @@ async fn stream_response(
                 return;
             }
         };
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        if buffer.contains('\r') {
-            buffer = buffer.replace("\r\n", "\n").replace('\r', "\n");
+        if carry_cr {
+            pending.push(b'\r');
+            carry_cr = false;
         }
-        while let Some(position) = buffer.find("\n\n") {
-            let event: String = buffer.drain(..position + 2).collect();
+        pending.extend_from_slice(&chunk);
+
+        // SSE line endings are LF, CRLF or CR. Normalise to LF on bytes, but
+        // hold a trailing CR back: it may be the first half of a CRLF pair.
+        let mut normalised = Vec::with_capacity(pending.len());
+        let mut index = 0;
+        while index < pending.len() {
+            if pending[index] == b'\r' {
+                if index + 1 == pending.len() {
+                    carry_cr = true;
+                    index += 1;
+                    continue;
+                }
+                normalised.push(b'\n');
+                index += if pending[index + 1] == b'\n' { 2 } else { 1 };
+            } else {
+                normalised.push(pending[index]);
+                index += 1;
+            }
+        }
+        pending = normalised;
+
+        while let Some(position) = pending.windows(2).position(|pair| pair == &b"\n\n"[..]) {
+            let event = pending.drain(..position + 2).collect::<Vec<u8>>();
+            let event = match String::from_utf8(event) {
+                Ok(event) => event,
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::Error(ApiError::internal(format!(
+                        "mlxcel sent invalid UTF-8 in an SSE frame: {err}"
+                    ))));
+                    lock(&cancel.in_flight).remove(&id);
+                    return;
+                }
+            };
             for line in event.lines() {
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;

@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 use mlx_inference_server::worker::{
-    DeltaField, GenerateParams, GenerateRequest, GenerateStream, Worker, WorkerEvent,
+    DeltaField, GenerateParams, GenerateRequest, GenerateStream, Worker, WorkerEvent, WorkerStatus,
 };
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
@@ -28,10 +28,19 @@ struct Peer {
     status: StatusCode,
     hold: bool,
     n_ctx: u64,
+    /// When set, the chat route streams these byte chunks with a small gap so
+    /// they arrive as separate network reads (the UTF-8 boundary test).
+    chunks: Option<Arc<Vec<Vec<u8>>>>,
+    /// Flip to false to make `/health` answer 503 (the watchdog test).
+    health_ok: Arc<std::sync::atomic::AtomicBool>,
 }
 
-async fn health() -> &'static str {
-    r#"{"status":"ok"}"#
+async fn health(State(peer): State<Peer>) -> Response {
+    if peer.health_ok.load(std::sync::atomic::Ordering::SeqCst) {
+        (StatusCode::OK, r#"{"status":"ok"}"#).into_response()
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    }
 }
 
 async fn models(State(peer): State<Peer>) -> Json<Value> {
@@ -45,6 +54,18 @@ async fn models(State(peer): State<Peer>) -> Json<Value> {
 
 async fn chat(State(peer): State<Peer>, Json(body): Json<Value>) -> Response {
     *peer.captured.lock().expect("captured") = Some(body);
+    if let Some(chunks) = &peer.chunks {
+        let chunks: Vec<Vec<u8>> = chunks.as_ref().clone();
+        let stream = tokio_stream::iter(chunks).then(|chunk| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(chunk))
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .expect("chunked response");
+    }
     if peer.hold {
         return Response::builder()
             .status(StatusCode::OK)
@@ -67,6 +88,25 @@ async fn chat(State(peer): State<Peer>, Json(body): Json<Value>) -> Response {
         .into_response()
 }
 
+fn peer_app(peer: Peer) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(peer)
+}
+
+async fn spawn_app(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake peer");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("fake peer serves");
+    });
+    format!("http://{address}")
+}
+
 async fn spawn_peer(
     script: &str,
     status: StatusCode,
@@ -79,20 +119,40 @@ async fn spawn_peer(
         status,
         hold,
         n_ctx: 262_144,
+        chunks: None,
+        health_ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     };
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
-        .with_state(peer);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind fake peer");
-    let address = listener.local_addr().expect("address");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("fake peer serves");
-    });
-    (format!("http://{address}"), captured)
+    let base = spawn_app(peer_app(peer)).await;
+    (base, captured)
+}
+
+/// A peer whose `/health` can be flipped between 200 and 503.
+async fn spawn_health_peer() -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    let health_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let peer = Peer {
+        captured: Arc::new(Mutex::new(None)),
+        script: Arc::new(String::new()),
+        status: StatusCode::OK,
+        hold: false,
+        n_ctx: 262_144,
+        chunks: None,
+        health_ok: Arc::clone(&health_ok),
+    };
+    (spawn_app(peer_app(peer)).await, health_ok)
+}
+
+/// A peer that writes its SSE body in these exact byte chunks.
+async fn spawn_chunked_peer(chunks: Vec<Vec<u8>>) -> String {
+    let peer = Peer {
+        captured: Arc::new(Mutex::new(None)),
+        script: Arc::new(String::new()),
+        status: StatusCode::OK,
+        hold: false,
+        n_ctx: 262_144,
+        chunks: Some(Arc::new(chunks)),
+        health_ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    spawn_app(peer_app(peer)).await
 }
 
 fn worker(base_url: String) -> Arc<MlxcelWorker> {
@@ -100,6 +160,17 @@ fn worker(base_url: String) -> Arc<MlxcelWorker> {
         base_url,
         "mlx-community/AREX-2-6bit",
     ))
+}
+
+/// A worker whose fake peer is already answering. An external engine is never
+/// assumed up, so the status is `Connecting` until the monitor's first probe.
+async fn ready_worker(base_url: String) -> Arc<MlxcelWorker> {
+    let worker = worker(base_url);
+    assert!(
+        worker.await_up(Duration::from_secs(5)).await,
+        "the fake peer never came up"
+    );
+    worker
 }
 
 fn request(params: GenerateParams) -> GenerateRequest {
@@ -143,7 +214,7 @@ const TOOL_STREAM: &str = concat!(
 #[tokio::test]
 async fn models_map_onto_the_external_id_and_preserve_the_alias() {
     let (base, _captured) = spawn_peer("", StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let records = worker.models().await.expect("models");
     assert_eq!(records.len(), 1);
     let record = &records[0];
@@ -158,7 +229,7 @@ async fn models_map_onto_the_external_id_and_preserve_the_alias() {
 #[tokio::test]
 async fn generate_maps_sse_frames_and_synthesises_usage() {
     let (base, captured) = spawn_peer(STREAM, StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams {
@@ -256,7 +327,7 @@ async fn generate_maps_sse_frames_and_synthesises_usage() {
 #[tokio::test]
 async fn generate_forwards_a_repetition_penalty_and_omits_it_when_unset() {
     let (base, captured) = spawn_peer(STREAM, StatusCode::OK, false).await;
-    let penalised = worker(base);
+    let penalised = ready_worker(base).await;
     drain(
         penalised
             .generate(request(GenerateParams {
@@ -276,7 +347,7 @@ async fn generate_forwards_a_repetition_penalty_and_omits_it_when_unset() {
     );
 
     let (base, captured) = spawn_peer(STREAM, StatusCode::OK, false).await;
-    let plain = worker(base);
+    let plain = ready_worker(base).await;
     drain(
         plain
             .generate(request(GenerateParams::default()))
@@ -294,7 +365,7 @@ async fn generate_forwards_a_repetition_penalty_and_omits_it_when_unset() {
 #[tokio::test]
 async fn a_tool_only_stream_forwards_every_fragment_in_order() {
     let (base, _captured) = spawn_peer(TOOL_STREAM, StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -371,7 +442,7 @@ async fn a_complete_tool_delta_normalises_object_arguments_and_missing_fields() 
         "data: [DONE]\n\n",
     );
     let (base, _captured) = spawn_peer(script, StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -412,7 +483,7 @@ async fn tool_and_content_deltas_keep_their_engine_frame_order() {
         "data: [DONE]\n\n",
     );
     let (base, _captured) = spawn_peer(script, StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -466,7 +537,7 @@ async fn tool_and_content_deltas_keep_their_engine_frame_order() {
 #[tokio::test]
 async fn tool_choice_and_template_kwargs_reach_the_sidecar_verbatim() {
     let (base, captured) = spawn_peer(STREAM, StatusCode::OK, false).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
 
     let mut kwargs = serde_json::Map::new();
     kwargs.insert("enable_thinking".to_owned(), json!(true));
@@ -540,7 +611,7 @@ async fn a_non_success_response_becomes_the_first_error_event() {
         false,
     )
     .await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -567,7 +638,7 @@ async fn a_malformed_frame_is_an_error_not_a_silent_truncation() {
         false,
     )
     .await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -595,7 +666,7 @@ async fn a_stream_that_lacks_done_is_an_error() {
         false,
     )
     .await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let events = drain(
         worker
             .generate(request(GenerateParams::default()))
@@ -612,7 +683,7 @@ async fn a_stream_that_lacks_done_is_an_error() {
 #[tokio::test]
 async fn cancel_ends_the_stream_without_a_terminal_event() {
     let (base, _captured) = spawn_peer("", StatusCode::OK, true).await;
-    let worker = worker(base);
+    let worker = ready_worker(base).await;
     let mut stream = worker
         .generate(request(GenerateParams::default()))
         .await
@@ -635,4 +706,100 @@ async fn an_unreachable_peer_is_worker_unavailable() {
         error,
         mlx_inference_server::worker::WorkerError::Unavailable(_)
     ));
+}
+
+/// A multibyte glyph split across two network reads must survive intact.
+/// Decoding each chunk independently turned it into U+FFFD before the frame
+/// was complete (`String::from_utf8_lossy` per chunk).
+#[tokio::test]
+async fn split_multibyte_frames_are_decoded_intact() {
+    let text = "Grüße ✓";
+    let frame = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n"
+    );
+    let mut body = frame.into_bytes();
+    body.extend_from_slice(b"data: [DONE]\n\n");
+
+    // Split inside the two-byte 'ü' (0xC3 0xBC), so chunk one ends mid-glyph.
+    let position = body
+        .iter()
+        .position(|byte| *byte == 0xC3)
+        .expect("the fixture carries a two-byte glyph");
+    let chunks = vec![body[..position + 1].to_vec(), body[position + 1..].to_vec()];
+
+    let worker = ready_worker(spawn_chunked_peer(chunks).await).await;
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        drain(
+            worker
+                .generate(request(GenerateParams::default()))
+                .await
+                .expect("stream"),
+        ),
+    )
+    .await
+    .expect("the split stream completes");
+
+    let delta = events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::Delta {
+                field: DeltaField::Content,
+                text,
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a content delta");
+    assert_eq!(delta, text, "the glyph must survive the chunk boundary");
+    assert!(
+        !delta.contains('\u{FFFD}'),
+        "no replacement characters: {delta:?}"
+    );
+    assert!(matches!(events.last(), Some(WorkerEvent::Done { .. })));
+}
+
+/// After `Up`, a spawned engine that stops answering is noticed and stopped,
+/// so the supervisor's exit path restarts it.
+#[tokio::test]
+async fn watchdog_marks_down_and_recovers() {
+    let (base, health) = spawn_health_peer().await;
+    let worker = MlxcelWorker::start(
+        MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit")
+            .with_health_monitor(Duration::from_millis(30), 2),
+    );
+    assert!(worker.await_up(Duration::from_secs(5)).await);
+
+    health.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.status().is_up() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watchdog declares the engine down");
+
+    health.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        worker.await_up(Duration::from_secs(5)).await,
+        "an external engine returns to up once it answers again"
+    );
+}
+
+/// `MLXCEL_SPAWN=false` is not a claim that the engine is there.
+#[tokio::test]
+async fn external_engine_is_connecting_until_it_answers() {
+    let dead = MlxcelWorker::start(MlxcelConfig::for_test(
+        "http://127.0.0.1:9".to_owned(),
+        "mlx-community/AREX-2-6bit",
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(dead.status(), WorkerStatus::Connecting),
+        "no engine answered, so readiness must not claim up: {:?}",
+        dead.status()
+    );
+
+    let (base, _captured) = spawn_peer("", StatusCode::OK, false).await;
+    let live = MlxcelWorker::start(MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit"));
+    assert!(live.await_up(Duration::from_secs(5)).await);
 }

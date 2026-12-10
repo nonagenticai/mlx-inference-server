@@ -7,9 +7,10 @@
 //! two replicas arrive at once. This module turns the invisible queue into an
 //! honest, bounded wait and then a `429` with `Retry-After`.
 //!
-//! The slot is process-wide ([`Admission::global`]) because the engine is one
-//! process with one slot; a per-router copy would be a lie. Use
-//! [`Admission::new`] for an isolated gate (tests, or a future second engine).
+//! The slot is owned by the [`super::AppState`] because the engine is one
+//! process with one slot and the app is what talks to it; a per-router copy
+//! would be a lie in the other direction. Use [`Admission::new`] for an isolated
+//! gate (tests, or a future second engine).
 //!
 //! # Cancellation
 //!

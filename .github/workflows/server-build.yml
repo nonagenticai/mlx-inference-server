@@ -1,0 +1,44 @@
+name: Server build
+
+# A deployable macOS arm64 binary for the front server. `engine.yml` builds the
+# engine; nothing built the server, so hosts ran whatever was last copied by
+# hand. This produces an artifact with a GitHub-hosted provenance.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "server-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - name: Assert the runner is Apple Silicon
+        run: |
+          set -euo pipefail
+          uname -m
+          [ "$(uname -m)" = "arm64" ] || { echo "::error::this job must build on arm64"; exit 1; }
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked -p mlx-inference-server
+
+      - name: Verify the binary runs
+        run: ./rust/target/release/mlx-inference-server --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlx-inference-server-darwin-arm64
+          path: rust/target/release/mlx-inference-server
+          if-no-files-found: error

@@ -141,20 +141,32 @@ Everything is environment. The launcher sets the first block for local use.
 | `OPENAI_API_PORT` / `PORT` | `8998` | Bind port |
 | `MLXCEL_BIN` | `mlxcel-server` | Engine binary (Homebrew installs it on PATH) |
 | `MLXCEL_MODEL` | resolved snapshot | Checkpoint directory or repo id passed to the engine |
+| `MLXCEL_EMBEDDING_MODEL` | — | Side checkpoint served on `/v1/embeddings` |
+| `MLXCEL_RERANKER_MODEL` | — | Side checkpoint served on `/v1/rerank` |
+| `MLXCEL_IMAGE_MODEL` | — | Image checkpoint; required when `image` is named |
+| `MLXCEL_CAPABILITIES` | chat + every configured side checkpoint | Which routes exist, e.g. `chat,embedding,rerank` |
+| `MLXCEL_IMAGE_TIMEOUT_SECS` | `600` | Per-request budget for a forwarded image generation |
 | `MLXCEL_PORT` | `8996` | Engine loopback port |
 | `MLXCEL_API_KEY` | `mlx-inference-local` | Bearer the engine requires on loopback |
 | `MLXCEL_READY_TIMEOUT_SECS` | `300` | Bound on a cold model load |
 | `MLXCEL_SPAWN` | `true` | `false` connects to an externally managed engine |
+| `MLXCEL_HEALTH_INTERVAL_SECS` | `15` | Gap between engine `/health` probes; `0` disables monitoring |
+| `MLXCEL_HEALTH_FAILURES` | `3` | Consecutive failed probes before the engine is declared down |
+| `SHUTDOWN_GRACE_SECS` | `30` | In-flight responses may finish this long after SIGTERM |
+| `MLXCEL_STOP_TIMEOUT_SECS` | `35` | Engine must exit this long after SIGTERM, else SIGKILL |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
+| `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
+| `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |
 | `AUTH_ENABLED` | `true` | JWT authentication on/off |
 | `API_KEY` | — | Optional static bearer for the `/v1` surface |
 | `JWT_PUBLIC_KEY` / `JWT_PUBLIC_KEY_PATH` | — | RS256 public key, inline or file |
 | `JWT_ALGORITHM` | `RS256` | Anything else is rejected at startup |
 | `JWT_ISSUER` / `JWT_AUDIENCE` | — | Validated when set |
 | `TRUSTED_CIDRS` | see above | Peers that bypass the JWT requirement |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:8998,http://127.0.0.1:8998` | Comma-separated |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` (the launcher sets `:8998` + `127.0.0.1:8998`) | Comma-separated |
+| `W2V_LICENSE_GATE_ENABLED` | off | Arm the licence gate (needs `W2V_LICENSES_URL`) |
 | `LOG_LEVEL` / `LOG_FORMAT` | `INFO` / text | `json` for structured logs |
 
 Serving the model and the measured performance live in [`mlx.md`](mlx.md).
@@ -198,9 +210,10 @@ client.messages.create(
 ```
 
 Text, streaming, `tools`/`tool_use`/`tool_result` round-trips, base64 image blocks and extended
-thinking all work; `count_tokens` counts with the engine's own tokenizer. `response_format`, the
-OpenAI Responses API and embeddings are deliberately absent — see the out-of-scope list in
-[`docs/anthropic-contract.md`](docs/anthropic-contract.md).
+thinking all work; `count_tokens` counts with the engine's own tokenizer. `response_format` and the
+OpenAI Responses API are deliberately absent — see the out-of-scope list in
+[`docs/anthropic-contract.md`](docs/anthropic-contract.md). Embeddings are served when the host
+names the `embedding` capability (see the capability table above).
 
 ## Testing
 
@@ -210,7 +223,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace        # no model needed: the engine boundary is a fake SSE peer
 
-# contract replay against the frozen goldens (needs the running server)
+# contract replay against the frozen goldens (needs the running server;
+# CI does not run these — they are the on-demand oracle)
 cargo test --test contract -- --ignored --nocapture
 ```
 
@@ -223,18 +237,20 @@ Live ladders against a running server:
 
 ## Building the engine
 
-`mlxcel` publishes no tag newer than v0.8.1, and two fixes this project needs are main-only:
-Kokoro TTS start-up without a tokenizer file (`5e3000e1f6`) and the Metal prefill SDPA chunk
-gate (`#3049`). So `scripts/build-mlxcel.sh` builds from a **pinned revision**, writes that
-revision to `vendor/mlxcel/REVISION`, and refuses to build if the checkout lacks either fix.
-The binary itself reports only the crate version (`0.8.1`), so that file is the only durable
-link between a deployed engine and its source.
+`scripts/build-mlxcel.sh` builds `mlxcel` from a **pinned revision** (v0.9.0 upstream), writes that
+revision to `vendor/mlxcel/REVISION`, and refuses to build when the checkout lacks the fixes this
+project depends on (Kokoro TTS start-up without a tokenizer file, the Metal prefill SDPA chunk
+gate). The binary itself reports only the crate version, so that file is the only durable link
+between a deployed engine and its source.
 
-Everything else about the build is accommodation, not behaviour: `patches/mlxcel-pinned-local-metallib-overlay.patch`
-reuses the matching release artifact's `mlx.metallib` and a clang-based `xcrun metal` shim is
-put on PATH, because this host has only the Command Line Tools. The result installs under
-`vendor/mlxcel/`, which `serve_rust.sh` prefers over the Homebrew binary. See
-[`mlx.md`](mlx.md) for the measurements and the memory settings that go with it.
+Everything else about the build is accommodation, not behaviour: the overlay patch reuses a
+prebuilt `mlx.metallib` and a clang-based `xcrun metal` shim is put on PATH, because this host has
+only the Command Line Tools. The engine binary and the metallib must come from the **same release
+artifact** — a mismatched pair loads the model, answers `/health`, and aborts on the first
+quantized op — so the script resolves the metallib from the installed `mlxcel` formula and drops
+any CMake cache entry that points at a different one. The result installs under `vendor/mlxcel/`,
+which `serve_rust.sh` prefers over the Homebrew binary. See [`mlx.md`](mlx.md) for the measurements
+and the memory settings that go with it.
 
 ## Layout
 

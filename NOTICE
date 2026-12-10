@@ -1,0 +1,20 @@
+mlx-inference-server
+
+Copyright 2025-2026 the nonagenticai authors. Licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+This product runs, but does not vendor, the following separately distributed
+software:
+
+- MLX (https://github.com/ml-explore/mlx), Copyright 2023 Apple Inc., licensed
+  under the MIT License. It is the array framework the inference engine is built
+  on and the source of the MLX Metal kernels the engine executes.
+
+- mlxcel (https://github.com/lablup/mlxcel), Copyright 2025-2026 Lablup Inc.,
+  licensed under the Apache License, Version 2.0. It is the inference engine,
+  installed from the lablup/tap/mlxcel Homebrew tap or built from a pinned
+  revision by scripts/build-mlxcel.sh, and run as a separate process supervised
+  by this server.
+
+No part of either project is modified in, or redistributed from, this
+repository.
