@@ -44,19 +44,35 @@ const MESSAGE_FIELDS: [&str; 7] = [
 const ROLES: [&str; 5] = ["system", "user", "assistant", "tool", "function"];
 
 /// `POST /v1/chat/completions`.
+///
+/// Takes the process-wide generation slot. The engine runs `--parallel 1` and
+/// queues silently otherwise, so without this gate two callers both read 200
+/// and the second inherits the first's latency invisibly (the defect
+/// [`super::admission`] documents). The guard moves into the response body, so a
+/// streaming response holds the slot until its last frame.
 pub async fn create_chat_completion(State(app): State<AppState>, body: Bytes) -> Response {
-    match chat_completion(app, &body).await {
+    let guard = match app.admission.acquire().await {
+        Ok(guard) => guard,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let response = match chat_completion(app, &body).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
-    }
+    };
+    super::hold_guard_for_body(response, guard)
 }
 
 /// `POST /v1/completions`.
 pub async fn create_completion(State(app): State<AppState>, body: Bytes) -> Response {
-    match completion(app, &body).await {
+    let guard = match app.admission.acquire().await {
+        Ok(guard) => guard,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let response = match completion(app, &body).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
-    }
+    };
+    super::hold_guard_for_body(response, guard)
 }
 
 async fn chat_completion(app: AppState, body: &[u8]) -> Result<Response, ApiError> {

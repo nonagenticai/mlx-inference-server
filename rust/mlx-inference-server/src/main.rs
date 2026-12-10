@@ -59,29 +59,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mlxcel worker starting"
     );
     let worker = MlxcelWorker::start(mlxcel);
-    // The sidecar holds ~20 GB; do not orphan it on Ctrl-C or SIGTERM.
+    // The sidecar holds ~20 GB; do not orphan it on Ctrl-C or SIGTERM. It is
+    // stopped only after the HTTP surface has drained.
     let shutdown_handle = Arc::clone(&worker);
     let worker: Arc<dyn Worker> = worker;
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        shutdown_handle.shutdown();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        std::process::exit(0);
-    });
 
     let app = router(AppState::new(config.clone(), worker));
 
     let addr = config.bind_addr();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "mlx-inference-server listening");
+
+    // Phase 1: stop accepting and let in-flight responses finish, bounded by
+    // SHUTDOWN_GRACE_SECS. Phase 2: stop the engine and wait for it to exit.
     // `with_connect_info` is what makes the peer address available to the auth
     // middleware's TRUSTED_CIDRS bypass. Without it every request looks like it
     // came from nowhere, and a loopback client is challenged for a token.
-    axum::serve(
+    let grace = config.shutdown_grace;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (deadline_tx, deadline_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!(?grace, "shutdown signal received; draining");
+        let _ = stop_tx.send(());
+        if !grace.is_zero() {
+            tokio::time::sleep(grace).await;
+        }
+        let _ = deadline_tx.send(());
+    });
+
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(async move {
+        let _ = stop_rx.await;
+    });
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => result?,
+        _ = async { let _ = deadline_rx.await; } => {
+            tracing::warn!(?grace, "shutdown drain deadline reached; cutting remaining connections");
+        }
+    }
+
+    shutdown_handle
+        .shutdown_and_wait(config.mlxcel_stop_timeout)
+        .await;
     Ok(())
 }
 

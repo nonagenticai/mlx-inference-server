@@ -1,0 +1,54 @@
+name: Preflight
+
+# The compile/lint/test loop for a lane, issue or slice branch. Pull requests
+# run `tests.yml`; a lane's own pushes need a verdict too, and without this
+# workflow the only options were a local build or finding out on the PR.
+on:
+  push:
+    branches:
+      - "lane/**"
+      - "issue/**"
+      - "slice/**"
+  workflow_dispatch:
+
+concurrency:
+  group: preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Assert the CI toolchain matches rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          got=$(rustc --version | awk '{print $2}')
+          echo "pin=$want ci=$got"
+          [ "$want" = "$got" ] || { echo "::error::CI toolchain $got != pin $want"; exit 1; }
+
+      - name: Format
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: rust
+        run: cargo test --workspace

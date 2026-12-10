@@ -33,6 +33,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::audio::premaster::{FfmpegMasterer, Masterer};
 use crate::auth::{AnthropicApiKey, ApiKey, JwtAuth, api_key_layer, jwt_layer};
+use crate::capability::Capability;
 use crate::config::Config;
 use crate::licence::{LicenceConfig, LicenceGate};
 use crate::logging;
@@ -60,6 +61,9 @@ pub struct AppState {
     /// present; a host without ffmpeg gets one that hands clips back unchanged
     /// and says so in `X-TTS-Premaster-Degraded`.
     pub masterer: Arc<dyn Masterer>,
+    /// The process-wide generation slot. One instance per app, so a test can
+    /// inject a private gate instead of mutating the process-global one.
+    pub admission: Arc<Admission>,
 }
 
 impl AppState {
@@ -82,6 +86,7 @@ impl AppState {
             worker,
             started_at: Instant::now(),
             masterer,
+            admission: Admission::global().clone(),
         }
     }
 
@@ -122,26 +127,35 @@ pub fn router(state: AppState) -> Router {
     // `/v1/models`, `/v1/models/{id}`, `/v1/chat/completions`, `/v1/completions`
     // and `/v1/stats` have it; `/model/info` and `/metrics` do not (the JWT
     // middleware still guards both).
-    let v1: Router = Router::<AppState>::new()
-        .route("/v1/models", get(models::list_models))
-        // Wildcard so ids containing `/` (`mlx-community/AREX-2-6bit`) resolve;
-        // `openai_api.py` captures the same thing with `{model_id:path}`.
-        .route("/v1/models/{*model_id}", get(models::get_model))
-        .route("/v1/chat/completions", post(chat::create_chat_completion))
-        .route("/v1/completions", post(chat::create_completion))
-        // The Mistral document-OCR surface `strata_ingest` speaks. It lives in
-        // the v1 group so it carries the same static API key and the same body
-        // budget as the image-bearing chat routes — a PDF posted as base64 is
-        // larger than axum's 2 MiB default.
-        .route("/v1/ocr", post(ocr::ocr))
-        .route_layer(api_key_layer(ApiKey::from_config(&state.config)))
-        // These handlers take the raw body as `Bytes`, which is subject to
-        // axum's 2 MiB `DefaultBodyLimit`. A single 3 MB photo is ~4 MB of
-        // base64, so the default rejected legal image requests with a bare 413
-        // before `media_gateway` could report the real problem. Size the limit
-        // from the media contract instead.
-        .layer(DefaultBodyLimit::max(max_chat_body_bytes()))
-        .with_state(state.clone());
+    // A capability route exists only on a host that names it. The generation
+    // surfaces are all chat-shaped, so they follow `MLXCEL_CAPABILITIES`
+    // exactly like the forwarded capability routes follow the worker: a speech
+    // or image host has no chat route to answer 503 from.
+    let chat_enabled = state.config.mlxcel_capabilities.contains(&Capability::Chat);
+    let v1: Router = {
+        let mut routes: Router<AppState> = Router::<AppState>::new()
+            .route("/v1/models", get(models::list_models))
+            // Wildcard so ids containing `/` (`mlx-community/AREX-2-6bit`) resolve;
+            // `openai_api.py` captures the same thing with `{model_id:path}`.
+            .route("/v1/models/{*model_id}", get(models::get_model));
+        if chat_enabled {
+            routes = routes
+                .route("/v1/chat/completions", post(chat::create_chat_completion))
+                .route("/v1/completions", post(chat::create_completion))
+                // The Mistral document-OCR surface `strata_ingest` speaks. It is
+                // a shaping layer over the chat route, so it follows `chat`.
+                .route("/v1/ocr", post(ocr::ocr));
+        }
+        routes
+            .route_layer(api_key_layer(ApiKey::from_config(&state.config)))
+            // These handlers take the raw body as `Bytes`, which is subject to
+            // axum's 2 MiB `DefaultBodyLimit`. A single 3 MB photo is ~4 MB of
+            // base64, so the default rejected legal image requests with a bare 413
+            // before `media_gateway` could report the real problem. Size the limit
+            // from the media contract instead.
+            .layer(DefaultBodyLimit::max(max_chat_body_bytes()))
+            .with_state(state.clone())
+    };
 
     // The Anthropic Messages surface. It must not go through the OpenAI
     // `ApiKey` layer: that layer treats an unset `API_KEY` as "no key
@@ -150,22 +164,25 @@ pub fn router(state: AppState) -> Router {
     // accepts `x-api-key` and `Authorization: Bearer`, and fails closed when
     // `AUTH_ENABLED=true` while `API_KEY` is unset.
     //
-    // Note: `/v1/chat/completions` and `/v1/completions` are *not* admission
-    // gated yet; only the Anthropic surface is, in this slice.
-    let messages: Router = Router::<AppState>::new()
-        .route("/v1/messages", post(create_message_admitted))
-        // Token counting is a metadata call, not a generation: it takes no
-        // admission slot, so it stays answerable while a generation holds the
-        // engine — which is exactly when a client wants to size its budget.
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
-        .route_layer(axum::middleware::from_fn_with_state(
-            AnthropicApiKey::from_config(&state.config),
-            anthropic_key_auth,
-        ))
-        // Same `Bytes` extractor and the same image content blocks as the
-        // OpenAI surface, so it needs the same body budget.
-        .layer(DefaultBodyLimit::max(max_chat_body_bytes()))
-        .with_state(state.clone());
+    // Token counting is a metadata call, not a generation: it stays mounted on
+    // every host. `/v1/messages` itself is chat-shaped and follows the
+    // capability list.
+    let messages: Router = {
+        let mut routes: Router<AppState> = Router::<AppState>::new()
+            .route("/v1/messages/count_tokens", post(anthropic::count_tokens));
+        if chat_enabled {
+            routes = routes.route("/v1/messages", post(create_message_admitted));
+        }
+        routes
+            .route_layer(axum::middleware::from_fn_with_state(
+                AnthropicApiKey::from_config(&state.config),
+                anthropic_key_auth,
+            ))
+            // Same `Bytes` extractor and the same image content blocks as the
+            // OpenAI surface, so it needs the same body budget.
+            .layer(DefaultBodyLimit::max(max_chat_body_bytes()))
+            .with_state(state.clone())
+    };
 
     let base: Router = Router::<AppState>::new()
         .route("/health", get(health::health))
@@ -230,7 +247,7 @@ async fn create_message_admitted(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let guard = match Admission::global().acquire().await {
+    let guard = match app.admission.acquire().await {
         Ok(guard) => guard,
         Err(rejected) => return overloaded_response(&rejected),
     };
@@ -253,7 +270,7 @@ fn overloaded_response(rejected: &AdmissionRejected) -> Response {
 /// The `map` closure owns the guard, and the `Map` stream owns the closure, so
 /// the slot is released exactly when the body is: after the last frame is
 /// sent, or when a disconnected client drops the body.
-fn hold_guard_for_body(response: Response, guard: AdmissionGuard) -> Response {
+pub(crate) fn hold_guard_for_body(response: Response, guard: AdmissionGuard) -> Response {
     let (parts, body) = response.into_parts();
     let stream = body.into_data_stream().map(move |chunk| {
         let _held = &guard;

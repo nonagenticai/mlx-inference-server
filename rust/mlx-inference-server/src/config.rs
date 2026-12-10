@@ -35,6 +35,21 @@ pub const DEFAULT_MLXCEL_READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// under that, above any real render, and well above the 120 s the other
 /// capabilities use.
 pub const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default gap between engine health probes once the engine has answered.
+///
+/// The probe is cheap (`/health` reads atomics in the engine) and never waits on
+/// a generation, so a busy engine still answers; 15 s keeps a wedged engine from
+/// holding a dead status for long without adding meaningful traffic.
+pub const DEFAULT_MLXCEL_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+/// Consecutive failed probes before the engine is declared down.
+pub const DEFAULT_MLXCEL_HEALTH_FAILURES: u32 = 3;
+/// Time in-flight HTTP responses get to finish after SIGTERM or SIGINT.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Time the engine child gets to exit after SIGTERM before it is killed.
+///
+/// The engine drains live responses for 30 s on SIGTERM (its default), so this
+/// sits just above that bound.
+pub const DEFAULT_MLXCEL_STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Only RS256 is supported, matching `config.Settings.JWT_ALGORITHM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +126,18 @@ pub struct Config {
     pub mlxcel_ready_timeout: Duration,
     /// `MLXCEL_SPAWN`: false connects to an already-running sidecar.
     pub mlxcel_spawn: bool,
+    /// `MLXCEL_HEALTH_INTERVAL_SECS`: gap between probes once the engine is
+    /// answering. `0` disables the monitor.
+    pub mlxcel_health_interval: Duration,
+    /// `MLXCEL_HEALTH_FAILURES`: consecutive failed probes before the engine is
+    /// declared down and (when spawned) restarted.
+    pub mlxcel_health_failures: u32,
+    /// `SHUTDOWN_GRACE_SECS`: how long in-flight HTTP responses may finish after
+    /// a termination signal. `0` stops at once.
+    pub shutdown_grace: Duration,
+    /// `MLXCEL_STOP_TIMEOUT_SECS`: how long the engine child gets to exit after
+    /// SIGTERM before it is killed.
+    pub mlxcel_stop_timeout: Duration,
 }
 
 impl Config {
@@ -194,6 +221,40 @@ impl Config {
             ));
         }
 
+        let mlxcel_health_interval = match raw_non_empty(env, "MLXCEL_HEALTH_INTERVAL_SECS") {
+            Some(raw) => Duration::from_secs(
+                raw.parse::<u64>()
+                    .map_err(|_| ConfigError::InvalidHealthInterval(raw.to_owned()))?,
+            ),
+            None => DEFAULT_MLXCEL_HEALTH_INTERVAL,
+        };
+        let mlxcel_health_failures = match raw_non_empty(env, "MLXCEL_HEALTH_FAILURES") {
+            Some(raw) => {
+                let failures = raw
+                    .parse::<u32>()
+                    .map_err(|_| ConfigError::InvalidHealthFailures(raw.to_owned()))?;
+                if failures == 0 {
+                    return Err(ConfigError::InvalidHealthFailures(raw.to_owned()));
+                }
+                failures
+            }
+            None => DEFAULT_MLXCEL_HEALTH_FAILURES,
+        };
+        let shutdown_grace = match raw_non_empty(env, "SHUTDOWN_GRACE_SECS") {
+            Some(raw) => Duration::from_secs(
+                raw.parse::<u64>()
+                    .map_err(|_| ConfigError::InvalidShutdownGrace(raw.to_owned()))?,
+            ),
+            None => DEFAULT_SHUTDOWN_GRACE,
+        };
+        let mlxcel_stop_timeout = match raw_non_empty(env, "MLXCEL_STOP_TIMEOUT_SECS") {
+            Some(raw) => Duration::from_secs(
+                raw.parse::<u64>()
+                    .map_err(|_| ConfigError::InvalidStopTimeout(raw.to_owned()))?,
+            ),
+            None => DEFAULT_MLXCEL_STOP_TIMEOUT,
+        };
+
         Ok(Self {
             port,
             host,
@@ -227,6 +288,10 @@ impl Config {
             mlxcel_api_key: raw_non_empty(env, "MLXCEL_API_KEY").map(|raw| raw.trim().to_owned()),
             mlxcel_ready_timeout,
             mlxcel_spawn: parse_bool(env, "MLXCEL_SPAWN")?.unwrap_or(true),
+            mlxcel_health_interval,
+            mlxcel_health_failures,
+            shutdown_grace,
+            mlxcel_stop_timeout,
         })
     }
 
@@ -249,6 +314,10 @@ pub enum ConfigError {
     UnsupportedJwtAlgorithm(String),
     InvalidMlxcelPort(String),
     InvalidMlxcelTimeout(String),
+    InvalidHealthInterval(String),
+    InvalidHealthFailures(String),
+    InvalidShutdownGrace(String),
+    InvalidStopTimeout(String),
     InvalidCapability(String),
 }
 
@@ -266,6 +335,19 @@ impl fmt::Display for ConfigError {
             Self::InvalidMlxcelPort(value) => write!(f, "invalid MLXCEL_PORT: {value:?}"),
             Self::InvalidMlxcelTimeout(value) => {
                 write!(f, "invalid MLXCEL_READY_TIMEOUT_SECS: {value:?}")
+            }
+            Self::InvalidHealthInterval(value) => {
+                write!(f, "invalid MLXCEL_HEALTH_INTERVAL_SECS: {value:?}")
+            }
+            Self::InvalidHealthFailures(value) => write!(
+                f,
+                "invalid MLXCEL_HEALTH_FAILURES: {value:?} (want a positive integer)"
+            ),
+            Self::InvalidShutdownGrace(value) => {
+                write!(f, "invalid SHUTDOWN_GRACE_SECS: {value:?}")
+            }
+            Self::InvalidStopTimeout(value) => {
+                write!(f, "invalid MLXCEL_STOP_TIMEOUT_SECS: {value:?}")
             }
             Self::InvalidCapability(value) => write!(
                 f,
@@ -449,6 +531,34 @@ mod tests {
         assert_eq!(cfg.mlxcel_ready_timeout, DEFAULT_MLXCEL_READY_TIMEOUT);
         assert_eq!(cfg.mlxcel_api_key, None);
         assert!(cfg.mlxcel_spawn);
+        assert_eq!(cfg.mlxcel_health_interval, DEFAULT_MLXCEL_HEALTH_INTERVAL);
+        assert_eq!(cfg.mlxcel_health_failures, DEFAULT_MLXCEL_HEALTH_FAILURES);
+        assert_eq!(cfg.shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
+        assert_eq!(cfg.mlxcel_stop_timeout, DEFAULT_MLXCEL_STOP_TIMEOUT);
+    }
+
+    #[test]
+    fn supervision_knobs_parse_and_reject_bad_values() {
+        let cfg = Config::from_env(&env(&[
+            ("MLXCEL_HEALTH_INTERVAL_SECS", "0"),
+            ("MLXCEL_HEALTH_FAILURES", "5"),
+            ("SHUTDOWN_GRACE_SECS", "12"),
+            ("MLXCEL_STOP_TIMEOUT_SECS", "40"),
+        ]))
+        .expect("valid");
+        assert_eq!(cfg.mlxcel_health_interval, Duration::ZERO);
+        assert_eq!(cfg.mlxcel_health_failures, 5);
+        assert_eq!(cfg.shutdown_grace, Duration::from_secs(12));
+        assert_eq!(cfg.mlxcel_stop_timeout, Duration::from_secs(40));
+
+        assert_eq!(
+            Config::from_env(&env(&[("MLXCEL_HEALTH_FAILURES", "0")])).unwrap_err(),
+            ConfigError::InvalidHealthFailures("0".to_owned()),
+            "zero failures would declare the engine down on no evidence"
+        );
+        assert!(Config::from_env(&env(&[("MLXCEL_HEALTH_INTERVAL_SECS", "soon")])).is_err());
+        assert!(Config::from_env(&env(&[("SHUTDOWN_GRACE_SECS", "-1")])).is_err());
+        assert!(Config::from_env(&env(&[("MLXCEL_STOP_TIMEOUT_SECS", "x")])).is_err());
     }
 
     #[test]
