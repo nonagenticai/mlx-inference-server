@@ -8,16 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- `Capability::Image` and `POST /v1/images/generations`, forwarded unchanged to the engine,
-  plus `POST /api/image/generate` — the legacy `w2v` dialect (`prompt`, `width`, `height`,
-  `steps`, `guidance`, `seed`, `negative_prompt` → `image_base64`) that the Python/mflux
-  service on mini1:9204 serves today. Two translations are deliberate: a step count below 8
-  is a distilled-model ask (FLUX-schnell defaults to 4) and is replaced by the flow model's
-  default, and `guidance <= 1.0` means "no CFG" and is replaced the same way; both are sent
-  explicitly so the value echoed back is the one the engine ran. An image-only host passes
-  `--image-model` and **no** `-m` (the engine's image-only mode), and its forward budget is
-  `MLXCEL_IMAGE_TIMEOUT_SECS` (600 s default) instead of the 120 s the other capabilities
-  keep.
+- `Capability::Image` and `POST /v1/images/generations`, forwarded unchanged to the engine. An
+  image-only host passes `--image-model` and **no** `-m` (the engine's image-only mode), and its
+  forward budget is `MLXCEL_IMAGE_TIMEOUT_SECS` (600 s default) instead of the 120 s the other
+  capabilities keep. The legacy `/api/image/generate` dialect the Python `w2v` service served was
+  retired with that caller; the native route is the only image API here.
 - `POST /v1/ocr`, the Mistral document-OCR contract `strata_ingest` speaks: a
   `document_url`/`image_url` (base64 `data:` URI or guarded HTTP fetch), PDFs rasterised
   page by page with `pdftoppm` at the reference's 200 dpi, one `OCR:` chat turn per page
@@ -39,13 +34,34 @@ All notable changes to this project are documented here. The format follows
 - The engine build is pinned to an explicit upstream revision instead of whatever the
   local `$MLXCEL_SRC` clone happens to contain, and the build asserts that the revision
   carries the fixes this project depends on. See `scripts/build-mlxcel.sh`.
-- `scripts/parity_embed_rerank.py` gates on measurements instead of the invented
-  `cosine >= 0.9999` / exact-order pair that failed the port's own final run. The
-  2026-11-15 full-corpus measurement is in the docstring (cosine min `0.9976175`,
-  rerank `|Δ|` max `0.00138`, both now inside the gate), the rerank order is compared
-  with a documented tie band, and `--self-test` checks the gate logic without a network.
-  `--old-rerank-path` lets the harness compare two builds of this server, which is
-  what it is for now that `mlx_api` is retired.
+- `/v1/chat/completions` and `/v1/completions` take the same process-wide generation slot as
+  `/v1/messages`: the engine runs `--parallel 1` and queues silently, so an unguarded route
+  reported 200 while the second caller waited behind the first. A streaming response holds the
+  slot until its last frame; the wait is `ADMISSION_WAIT_SECS` (60 s default) and the rejection
+  is the OpenAI 429 envelope with `Retry-After`.
+- Chat-shaped routes follow `MLXCEL_CAPABILITIES`: `/v1/chat/completions`, `/v1/completions`,
+  `/v1/messages` and `/v1/ocr` are absent on a host that does not name `chat`, matching the
+  documented "a capability the host does not name is a 404". `/v1/messages/count_tokens` is
+  metadata and stays mounted.
+- An externally managed engine (`MLXCEL_SPAWN=false`) starts `Connecting` instead of claiming
+  `Up`; a monitor probes readiness and keeps watching after `Up`. After
+  `MLXCEL_HEALTH_FAILURES` (3 default) consecutive failed probes it marks the engine `Down` and,
+  for a spawned child, SIGTERMs it so the supervisor restarts it.
+  `MLXCEL_HEALTH_INTERVAL_SECS` (15 s default; `0` disables) sets the cadence.
+- SIGTERM now drains in-flight responses for `SHUTDOWN_GRACE_SECS` (30 s default) before the
+  engine is stopped, and waits `MLXCEL_STOP_TIMEOUT_SECS` (35 s default) for it to exit before
+  SIGKILL. The previous path killed the engine, slept 300 ms and exited, cutting live streams.
+
+### Fixed
+
+- Engine SSE is decoded as bytes and only **complete** events as UTF-8. A multibyte character
+  split across two network chunks was previously replaced with U+FFFD by a per-chunk
+  `String::from_utf8_lossy`, corrupting streamed text.
+- README corrected: embeddings are a served capability (not "deliberately absent"), the CORS
+  default and the pinned engine version match the code, and the env table lists the capability,
+  model, admission and supervision variables. A `NOTICE` file now carries the MLX (Apple, MIT)
+  and mlxcel (Lablup, Apache-2.0) attribution the README referenced.
+
 
 ## [0.1.0] - 2026-11-13
 

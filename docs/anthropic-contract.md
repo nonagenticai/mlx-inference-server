@@ -22,7 +22,8 @@ is no scheduler it exposes and none to write.
 worse than a rejection when the caller is `inference-router`, which holds a 900 s provider timeout and
 arms DEGRADED after three consecutive slow calls. So the server adds admission control whose job is
 **not** correctness — the engine already has that — but converting an invisible queue into an honest,
-bounded wait and then a `429`/`overloaded_error` with `Retry-After`.
+bounded wait and then an Anthropic `529 overloaded_error` with `Retry-After` (the OpenAI surface
+answers its own envelope, HTTP 429, for the same condition).
 
 ## P2 — the engine tokenizes
 
@@ -84,4 +85,5 @@ request — which is itself the contract, just enforced client-side.
 - Thinking blocks are opened with an empty signature; without it a real client fails to parse the
   first thinking frame, which is the frame this model always produces first.
 - `count_tokens` is implemented against `POST /tokenize`, not refused.
-- Admission control is a bounded-wait queue with a `429` terminal, not a reject-on-sight gate.
+- Admission control is a bounded-wait queue with a `529 overloaded_error` terminal (plus
+  `Retry-After`), not a reject-on-sight gate.

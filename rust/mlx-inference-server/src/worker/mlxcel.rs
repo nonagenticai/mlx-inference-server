@@ -287,12 +287,12 @@ impl MlxcelWorker {
     /// so this is the bound the front server gives it before SIGKILL.
     pub async fn shutdown_and_wait(&self, timeout: Duration) {
         self.shutdown();
-        if *lock(&self.child_pid).is_none() {
+        if lock(&self.child_pid).is_none() {
             return;
         }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if *lock(&self.child_pid).is_none() {
+            if lock(&self.child_pid).is_none() {
                 tracing::info!("mlxcel sidecar stopped");
                 return;
             }
