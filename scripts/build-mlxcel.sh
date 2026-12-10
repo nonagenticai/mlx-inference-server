@@ -155,13 +155,14 @@ if [ "$PREBUILT" = "1" ]; then
     exit 1
   }
 
-  # The overlay's CMake cache default names one release artifact, and CMake offers a cargo
-  # build script no channel to override it (cmake-rs ignores CMAKE_ARGS). Write the path this
-  # script just verified into that default, so the build copies the artifact it checked rather
-  # than whatever release the overlay happened to name. Idempotent: re-running rewrites the
-  # same quoted line. Measured 2026-12-10: a v0.9.0 pin with only the 0.9.0 artifact installed
-  # died in CMake on the overlay's hard-coded 0.8.1 path.
-  perl -pi -e 's{^(\s*)"[^"]*\.metallib"$}{$1"'"$METALLIB"'"}' "$OVERLAY_FILE"
+  # The overlay's CMake cache default names one release artifact. cmake-rs has no environment
+  # channel for it (CMAKE_ARGS is ignored; `define`/`configure_arg` exist, but build.rs reads
+  # neither from the environment), so write the path this script just verified into the source
+  # default. The value travels through the environment because perl would interpolate `$`, `@`
+  # or `\` in a spliced replacement. Idempotent: re-running rewrites the same quoted line.
+  # Measured 2026-12-10: a v0.9.0 pin with only the 0.9.0 artifact installed died in CMake on
+  # the overlay's hard-coded 0.8.1 path.
+  METALLIB="$METALLIB" perl -pi -e 's{^(\s*)"[^"]*\.metallib"$}{$1 . q{"} . $ENV{METALLIB} . q{"}}e' "$OVERLAY_FILE"
   grep -qF "\"$METALLIB\"" "$OVERLAY_FILE" || {
     echo "could not point the metallib overlay at $METALLIB" >&2
     exit 1
@@ -204,11 +205,37 @@ EOF
   chmod +x "$SHIM/xcrun"
 fi
 
-echo "building mlxcel $BUILT_REV in $SRC (this takes tens of minutes)..." >&2
 # The estate rule is that every repo on this box builds through cargo-guard, so
 # one shared target directory and two bounded slots are kept machine-wide.
 GUARD="${CARGO_GUARD:-$HOME/.claude/scripts/cargo-guard.py}"
 [ -x "$GUARD" ] || { echo "cargo-guard not found at $GUARD" >&2; exit 1; }
+
+# ⚠️ Resolved INSIDE $SRC. cargo-guard derives the shared target directory from
+# its working directory, and the build runs in $SRC — asking from this script's
+# own CWD (the mlx_inference checkout) answers with a DIFFERENT repo's target,
+# so the install step looked in a directory the build never wrote to and
+# reported "build produced no mlxcel-server" on a successful build.
+TARGET="$(cd "$SRC" && "$GUARD" --print-target)/release"
+
+# A CMake CACHE entry outranks the source default and build.rs reuses its build
+# directory, so a tree that once configured against a different artifact keeps
+# that path after the rewrite above — `set(... CACHE)` never overwrites an
+# existing entry. Drop only the caches whose entry disagrees: the source default
+# then wins on the next configure while _deps and object files stay. Measured
+# 2026-12-10: the rewrite alone left an already-failed tree still failing on
+# 0.8.1. Case-insensitive because CMake rewrites macOS paths to on-disk casing.
+if [ "$PREBUILT" = "1" ]; then
+  for cache in "$TARGET"/build/mlxcel-core-*/out/build/CMakeCache.txt; do
+    [ -f "$cache" ] || continue
+    if grep -q '^MLXCEL_PREBUILT_METALLIB:FILEPATH=' "$cache" &&
+      ! grep -qixF "MLXCEL_PREBUILT_METALLIB:FILEPATH=$METALLIB" "$cache"; then
+      echo "dropping stale CMake cache $cache (metallib entry disagrees)" >&2
+      rm -f "$cache"
+    fi
+  done
+fi
+
+echo "building mlxcel $BUILT_REV in $SRC (this takes tens of minutes)..." >&2
 (
   cd "$SRC"
   if [ "$PREBUILT" = "1" ]; then
@@ -223,12 +250,6 @@ GUARD="${CARGO_GUARD:-$HOME/.claude/scripts/cargo-guard.py}"
   fi
 ) >&2
 
-# ⚠️ Resolved INSIDE $SRC. cargo-guard derives the shared target directory from
-# its working directory, and the build above runs in $SRC — asking from this
-# script's own CWD (the mlx_inference checkout) answers with a DIFFERENT repo's
-# target, so the install step looked in a directory the build never wrote to and
-# reported "build produced no mlxcel-server" on a successful build.
-TARGET="$(cd "$SRC" && "$GUARD" --print-target)/release"
 [ -x "$TARGET/mlxcel-server" ] || {
   echo "build produced no $TARGET/mlxcel-server" >&2
   exit 1
