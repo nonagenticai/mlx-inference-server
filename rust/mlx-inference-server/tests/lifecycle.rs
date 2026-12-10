@@ -136,12 +136,20 @@ async fn sigterm_drains_the_in_flight_stream_and_exits_zero() {
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.bytes_stream();
 
-    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("first frame arrives")
-        .expect("a frame")
-        .expect("first bytes");
-    assert!(String::from_utf8_lossy(&first).contains("first"));
+    // Read until the first content frame. The front's first SSE chunk is its
+    // own role frame, so the first network read is not the first content.
+    let mut head: Vec<u8> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !String::from_utf8_lossy(&head).contains("first") {
+            match stream.next().await {
+                Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+                Some(Err(err)) => panic!("stream error before content: {err}"),
+                None => panic!("stream ended before any content"),
+            }
+        }
+    })
+    .await
+    .expect("the first content frame arrives");
 
     // Signal while the engine is still writing the second frame.
     let pid = child.id().expect("server pid") as libc::pid_t;
@@ -149,7 +157,7 @@ async fn sigterm_drains_the_in_flight_stream_and_exits_zero() {
         libc::kill(pid, libc::SIGTERM);
     }
 
-    let mut tail = first.to_vec();
+    let mut tail = head;
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(chunk) = stream.next().await {
             tail.extend_from_slice(&chunk.expect("stream survives"));
