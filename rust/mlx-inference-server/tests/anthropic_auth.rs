@@ -271,7 +271,7 @@ async fn a_missing_anthropic_version_is_a_400_invalid_request_error() {
 
 #[tokio::test]
 async fn the_admission_slot_follows_the_sse_body_not_the_handler_future() {
-    let mut state = AppState::new(
+    let state = AppState::new(
         config(true, Some(API_KEY)),
         Arc::new(FakeWorker {
             models: Ok(vec![record()]),
