@@ -82,6 +82,13 @@ impl ApiError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 
+    /// A bound elapsed while waiting on the engine or a rasteriser. The
+    /// reference server has no timeout responses, so `error_type_for` maps 504
+    /// to `api_error`; callers set a specific `code` (`timeout`).
+    pub fn gateway_timeout(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, message)
+    }
+
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.body.code = Some(code.into());
         self

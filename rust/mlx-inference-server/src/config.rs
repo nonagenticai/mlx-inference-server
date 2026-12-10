@@ -50,6 +50,26 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// The engine drains live responses for 30 s on SIGTERM (its default), so this
 /// sits just above that bound.
 pub const DEFAULT_MLXCEL_STOP_TIMEOUT: Duration = Duration::from_secs(35);
+/// Default ceiling on the pages OCR'd for one `/v1/ocr` request.
+///
+/// `strata_ingest` caps a PDF at 500 pages of its own (`STRATA_INGEST_MAX_PDF_PAGES`),
+/// so this matches the live caller's ceiling: no request that works today is refused,
+/// and a client that sends no page selection cannot make the front render a whole
+/// thousand-page document.
+pub const DEFAULT_OCR_MAX_PAGES: u32 = 500;
+/// Time one `pdftoppm` run gets before it is killed.
+pub const DEFAULT_PDFTOPPM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time one OCR page generation gets before the request fails.
+pub const DEFAULT_OCR_PAGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Time a chat request waits for the engine's response headers.
+///
+/// This is time-to-headers only: the engine streams the body after that, and a
+/// total deadline would cut legitimate long generations.
+pub const DEFAULT_MLXCEL_GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time a `/tokenize` call gets end to end (a metadata call, never a generation).
+pub const DEFAULT_MLXCEL_TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a wedged engine gets to exit after the watchdog's SIGTERM before SIGKILL.
+pub const DEFAULT_MLXCEL_WATCHDOG_KILL: Duration = Duration::from_secs(10);
 
 /// Only RS256 is supported, matching `config.Settings.JWT_ALGORITHM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +158,20 @@ pub struct Config {
     /// `MLXCEL_STOP_TIMEOUT_SECS`: how long the engine child gets to exit after
     /// SIGTERM before it is killed.
     pub mlxcel_stop_timeout: Duration,
+    /// `MLXCEL_GENERATE_TIMEOUT_SECS`: how long a chat request waits for the
+    /// engine's response headers.
+    pub mlxcel_generate_timeout: Duration,
+    /// `MLXCEL_TOKENIZE_TIMEOUT_SECS`: total budget for one `/tokenize` call.
+    pub mlxcel_tokenize_timeout: Duration,
+    /// `MLXCEL_WATCHDOG_KILL_SECS`: how long a wedged engine gets after the
+    /// watchdog's SIGTERM before it is SIGKILLed.
+    pub mlxcel_watchdog_kill: Duration,
+    /// `OCR_MAX_PAGES`: ceiling on pages rendered for one `/v1/ocr` request.
+    pub ocr_max_pages: u32,
+    /// `PDFTOPPM_TIMEOUT_SECS`: time one `pdftoppm` run gets before it is killed.
+    pub pdftoppm_timeout: Duration,
+    /// `OCR_PAGE_TIMEOUT_SECS`: time one page's generation gets.
+    pub ocr_page_timeout: Duration,
 }
 
 impl Config {
@@ -254,6 +288,43 @@ impl Config {
             ),
             None => DEFAULT_MLXCEL_STOP_TIMEOUT,
         };
+        let mlxcel_generate_timeout = parse_seconds(
+            env,
+            "MLXCEL_GENERATE_TIMEOUT_SECS",
+            DEFAULT_MLXCEL_GENERATE_TIMEOUT,
+        )?;
+        let mlxcel_tokenize_timeout = parse_seconds(
+            env,
+            "MLXCEL_TOKENIZE_TIMEOUT_SECS",
+            DEFAULT_MLXCEL_TOKENIZE_TIMEOUT,
+        )?;
+        let mlxcel_watchdog_kill = parse_seconds(
+            env,
+            "MLXCEL_WATCHDOG_KILL_SECS",
+            DEFAULT_MLXCEL_WATCHDOG_KILL,
+        )?;
+        let pdftoppm_timeout =
+            parse_seconds(env, "PDFTOPPM_TIMEOUT_SECS", DEFAULT_PDFTOPPM_TIMEOUT)?;
+        let ocr_page_timeout =
+            parse_seconds(env, "OCR_PAGE_TIMEOUT_SECS", DEFAULT_OCR_PAGE_TIMEOUT)?;
+        let ocr_max_pages = match raw_non_empty(env, "OCR_MAX_PAGES") {
+            Some(raw) => {
+                let pages = raw
+                    .parse::<u32>()
+                    .map_err(|_| ConfigError::InvalidSeconds {
+                        key: "OCR_MAX_PAGES",
+                        value: raw.to_owned(),
+                    })?;
+                if pages == 0 {
+                    return Err(ConfigError::InvalidSeconds {
+                        key: "OCR_MAX_PAGES",
+                        value: raw.to_owned(),
+                    });
+                }
+                pages
+            }
+            None => DEFAULT_OCR_MAX_PAGES,
+        };
 
         Ok(Self {
             port,
@@ -292,6 +363,12 @@ impl Config {
             mlxcel_health_failures,
             shutdown_grace,
             mlxcel_stop_timeout,
+            mlxcel_generate_timeout,
+            mlxcel_tokenize_timeout,
+            mlxcel_watchdog_kill,
+            ocr_max_pages,
+            pdftoppm_timeout,
+            ocr_page_timeout,
         })
     }
 
@@ -310,7 +387,10 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidPort(String),
-    InvalidBool { key: &'static str, value: String },
+    InvalidBool {
+        key: &'static str,
+        value: String,
+    },
     UnsupportedJwtAlgorithm(String),
     InvalidMlxcelPort(String),
     InvalidMlxcelTimeout(String),
@@ -318,6 +398,12 @@ pub enum ConfigError {
     InvalidHealthFailures(String),
     InvalidShutdownGrace(String),
     InvalidStopTimeout(String),
+    /// A positive-integer seconds knob (`MLXCEL_GENERATE_TIMEOUT_SECS`,
+    /// `OCR_MAX_PAGES`, …) that did not parse or was zero.
+    InvalidSeconds {
+        key: &'static str,
+        value: String,
+    },
     InvalidCapability(String),
 }
 
@@ -348,6 +434,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidStopTimeout(value) => {
                 write!(f, "invalid MLXCEL_STOP_TIMEOUT_SECS: {value:?}")
+            }
+            Self::InvalidSeconds { key, value } => {
+                write!(f, "invalid {key}: {value:?} (want a positive integer)")
             }
             Self::InvalidCapability(value) => write!(
                 f,
@@ -380,6 +469,25 @@ fn raw_non_empty<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a 
     env.get(key)
         .map(String::as_str)
         .filter(|v| !v.trim().is_empty())
+}
+
+/// Parse a seconds knob, falling back to `default` when unset or empty.
+fn parse_seconds(
+    env: &HashMap<String, String>,
+    key: &'static str,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    match raw_non_empty(env, key) {
+        Some(raw) => {
+            raw.parse::<u64>()
+                .map(Duration::from_secs)
+                .map_err(|_| ConfigError::InvalidSeconds {
+                    key,
+                    value: raw.to_owned(),
+                })
+        }
+        None => Ok(default),
+    }
 }
 
 /// Parse `MODELS`, which the launchers set as a JSON array
@@ -535,6 +643,45 @@ mod tests {
         assert_eq!(cfg.mlxcel_health_failures, DEFAULT_MLXCEL_HEALTH_FAILURES);
         assert_eq!(cfg.shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
         assert_eq!(cfg.mlxcel_stop_timeout, DEFAULT_MLXCEL_STOP_TIMEOUT);
+    }
+
+    #[test]
+    fn the_bound_knobs_default_and_validate() {
+        let cfg = Config::from_env(&env(&[])).expect("config parses");
+        assert_eq!(cfg.ocr_max_pages, DEFAULT_OCR_MAX_PAGES);
+        assert_eq!(cfg.pdftoppm_timeout, DEFAULT_PDFTOPPM_TIMEOUT);
+        assert_eq!(cfg.ocr_page_timeout, DEFAULT_OCR_PAGE_TIMEOUT);
+        assert_eq!(cfg.mlxcel_generate_timeout, DEFAULT_MLXCEL_GENERATE_TIMEOUT);
+        assert_eq!(cfg.mlxcel_tokenize_timeout, DEFAULT_MLXCEL_TOKENIZE_TIMEOUT);
+        assert_eq!(cfg.mlxcel_watchdog_kill, DEFAULT_MLXCEL_WATCHDOG_KILL);
+
+        let cfg = Config::from_env(&env(&[
+            ("OCR_MAX_PAGES", "32"),
+            ("PDFTOPPM_TIMEOUT_SECS", "5"),
+            ("OCR_PAGE_TIMEOUT_SECS", "9"),
+            ("MLXCEL_GENERATE_TIMEOUT_SECS", "11"),
+            ("MLXCEL_TOKENIZE_TIMEOUT_SECS", "3"),
+            ("MLXCEL_WATCHDOG_KILL_SECS", "2"),
+        ]))
+        .expect("config parses");
+        assert_eq!(cfg.ocr_max_pages, 32);
+        assert_eq!(cfg.pdftoppm_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.ocr_page_timeout, Duration::from_secs(9));
+        assert_eq!(cfg.mlxcel_generate_timeout, Duration::from_secs(11));
+        assert_eq!(cfg.mlxcel_tokenize_timeout, Duration::from_secs(3));
+        assert_eq!(cfg.mlxcel_watchdog_kill, Duration::from_secs(2));
+
+        // A page ceiling of zero would make the route useless, and a non-number
+        // must fail at startup rather than silently fall back to the default.
+        for (key, value) in [("OCR_MAX_PAGES", "0"), ("OCR_PAGE_TIMEOUT_SECS", "soon")] {
+            assert_eq!(
+                Config::from_env(&env(&[(key, value)])).unwrap_err(),
+                ConfigError::InvalidSeconds {
+                    key,
+                    value: value.to_owned()
+                }
+            );
+        }
     }
 
     #[test]

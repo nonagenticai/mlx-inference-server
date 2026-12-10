@@ -21,6 +21,7 @@
 //! `dimensions` is best-effort (0 when the format's header does not carry it).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -35,7 +36,7 @@ use tokio::process::Command;
 use tokio_stream::StreamExt;
 
 use crate::error::ApiError;
-use crate::media_gateway::{self, MediaLimits, ReqwestTransport};
+use crate::media_gateway::{self, MAX_IMAGE_BYTES, MediaLimits, ReqwestTransport};
 use crate::worker::{GenerateParams, GenerateRequest, WorkerEvent};
 
 use super::AppState;
@@ -89,6 +90,7 @@ pub async fn ocr(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -
 
 async fn run(app: &AppState, body: &[u8]) -> Result<Response, ApiError> {
     let request = OcrRequest::parse(body)?;
+    require_page_budget(request.pages.as_deref(), app.config.ocr_max_pages)?;
 
     let records = app.worker.models().await.map_err(worker_unavailable)?;
     if records.is_empty() {
@@ -98,11 +100,30 @@ async fn run(app: &AppState, body: &[u8]) -> Result<Response, ApiError> {
     let resolved = catalog.resolve_for_chat(request.model.as_deref().unwrap_or_default())?;
 
     let document = load_document(&request.document).await?;
-    let pages = render(&document, request.pages.as_deref(), pdftoppm_bin()).await?;
+    let options = RenderOptions {
+        pdftoppm: pdftoppm_bin(),
+        timeout: app.config.pdftoppm_timeout,
+        max_pages: app.config.ocr_max_pages,
+    };
+    let pages = render(&document, request.pages.as_deref(), &options).await?;
 
     let mut out = Vec::with_capacity(pages.len());
     for page in &pages {
-        let markdown = ocr_page(app, &resolved.id, &page.data_url()).await?;
+        // A page is one VLM generation on the engine's only slot. Without a
+        // budget, one stalled generation holds the request (and the slot) until
+        // the engine's own 600 s decode timeout, per page.
+        let markdown = tokio::time::timeout(
+            app.config.ocr_page_timeout,
+            ocr_page(app, &resolved.id, &page.data_url()),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::gateway_timeout(format!(
+                "OCR page {} did not finish within {:?} (OCR_PAGE_TIMEOUT_SECS)",
+                page.index, app.config.ocr_page_timeout
+            ))
+            .with_code("timeout")
+        })??;
         out.push(json!({
             "index": page.index,
             "markdown": markdown,
@@ -215,6 +236,25 @@ fn validate_pages(pages: &[u32]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Refuse a page selection that would run more OCR generations than the cap.
+///
+/// The cap is on the *length* of the selection, never on a page index: page 400
+/// of a 500-page document is a legal request. A `pages: null` request is bounded
+/// by the whole-document probe in [`render_pdf`] instead.
+fn require_page_budget(selection: Option<&[u32]>, max_pages: u32) -> Result<(), ApiError> {
+    if let Some(pages) = selection
+        && pages.len() as u32 > max_pages
+    {
+        return Err(ApiError::invalid_request(format!(
+            "pages names {} pages; at most {max_pages} may be OCR'd in one request (OCR_MAX_PAGES)",
+            pages.len()
+        ))
+        .with_code("invalid_document")
+        .with_param("pages"));
+    }
+    Ok(())
+}
+
 // ==================== document loading ====================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +274,7 @@ impl LoadedDocument {
 pub async fn load_document(document: &DocumentSpec) -> Result<LoadedDocument, ApiError> {
     let source = document.source();
     if let Some(rest) = source.strip_prefix("data:") {
-        return decode_data_uri(rest);
+        return decode_data_uri(rest, MAX_IMAGE_BYTES);
     }
     let url = Url::parse(source)
         .map_err(|err| ApiError::invalid_request(format!("invalid document URL: {err}")))?;
@@ -258,7 +298,7 @@ pub async fn load_document(document: &DocumentSpec) -> Result<LoadedDocument, Ap
     })
 }
 
-fn decode_data_uri(rest: &str) -> Result<LoadedDocument, ApiError> {
+fn decode_data_uri(rest: &str, max_bytes: usize) -> Result<LoadedDocument, ApiError> {
     let (meta, payload) = rest.split_once(',').ok_or_else(|| {
         ApiError::invalid_request("data: URI is missing its comma separator")
             .with_code("invalid_document")
@@ -277,12 +317,30 @@ fn decode_data_uri(rest: &str) -> Result<LoadedDocument, ApiError> {
         ))
         .with_code("invalid_document"));
     }
-    let bytes = STANDARD.decode(payload.trim()).map_err(|err| {
+    // The HTTP-fetch path is byte-capped by `MediaLimits` before the body is
+    // read; the inline path had no cap at all, so a request could carry any
+    // document the ~161 MB body limit allows. Check the encoded length first:
+    // base64 is 4 bytes per 3, so a payload that cannot decode to a legal
+    // document is refused before it is allocated.
+    let payload = payload.trim();
+    if payload.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(ApiError::invalid_request(format!(
+            "document is larger than the {max_bytes}-byte limit"
+        ))
+        .with_code("invalid_document"));
+    }
+    let bytes = STANDARD.decode(payload).map_err(|err| {
         ApiError::invalid_request(format!("data: URI is not valid base64: {err}"))
             .with_code("invalid_document")
     })?;
     if bytes.is_empty() {
         return Err(ApiError::invalid_request("document is empty").with_code("invalid_document"));
+    }
+    if bytes.len() > max_bytes {
+        return Err(ApiError::invalid_request(format!(
+            "document is larger than the {max_bytes}-byte limit"
+        ))
+        .with_code("invalid_document"));
     }
     Ok(LoadedDocument { bytes, media_type })
 }
@@ -293,7 +351,12 @@ fn decode_data_uri(rest: &str) -> Result<LoadedDocument, ApiError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedPage {
     pub index: u32,
-    pub png: Vec<u8>,
+    /// The page image exactly as it will be sent to the engine.
+    pub bytes: Vec<u8>,
+    /// The media type those bytes actually are. A PDF page is always a PNG; an
+    /// image document is whatever the caller uploaded, which is not necessarily
+    /// a PNG.
+    pub media_type: &'static str,
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
@@ -301,21 +364,63 @@ pub struct RenderedPage {
 
 impl RenderedPage {
     fn data_url(&self) -> String {
-        format!("data:image/png;base64,{}", STANDARD.encode(&self.png))
+        format!(
+            "data:{};base64,{}",
+            self.media_type,
+            STANDARD.encode(&self.bytes)
+        )
     }
 }
 
-/// Render every selected page to PNG. Images are their own single page; PDFs go
-/// through `pdftoppm`.
+/// How a document is rasterised for one request.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderOptions<'a> {
+    pub pdftoppm: &'a Path,
+    /// Bound on one rasteriser run; a timeout kills the process.
+    pub timeout: Duration,
+    /// Ceiling on pages for a request that names no selection.
+    pub max_pages: u32,
+}
+
+/// Render every selected page to an image. Images are their own single page;
+/// PDFs go through `pdftoppm`.
 pub async fn render(
     document: &LoadedDocument,
     pages: Option<&[u32]>,
-    pdftoppm: &Path,
+    options: &RenderOptions<'_>,
 ) -> Result<Vec<RenderedPage>, ApiError> {
     if document.is_pdf() {
-        render_pdf(&document.bytes, pages, pdftoppm).await
+        render_pdf(&document.bytes, pages, options).await
     } else {
         render_image(document, pages)
+    }
+}
+
+/// The media type of image bytes, from the magic header the formats carry.
+///
+/// Only the two formats `image_dimensions` also understands are sniffed. WebP
+/// and TIFF keep the type the caller declared: the engine's decoder for them is
+/// not verified, so this must not relabel them into something it might reject
+/// differently.
+fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// The declared media type as a static string; anything unexpected is treated
+/// as opaque bytes rather than guessed.
+fn declared_media_type(declared: &str) -> &'static str {
+    match declared {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/tiff" => "image/tiff",
+        _ => "application/octet-stream",
     }
 }
 
@@ -335,19 +440,74 @@ fn render_image(
     }
     let (width, height) = image_dimensions(&document.bytes);
     let dpi = png_dpi(&document.bytes).unwrap_or(72);
+    // The bytes are forwarded unchanged (no re-encode), so the label must be
+    // what they are: a JPEG labelled `image/png` is a lie the engine may act on.
+    let media_type = sniff_image_media_type(&document.bytes)
+        .unwrap_or_else(|| declared_media_type(&document.media_type));
     Ok(vec![RenderedPage {
         index: 0,
-        png: document.bytes.clone(),
+        bytes: document.bytes.clone(),
+        media_type,
         width,
         height,
         dpi,
     }])
 }
 
+/// Run one rasteriser command under the request's bound.
+///
+/// `kill_on_drop` is what makes the timeout meaningful: dropping the future
+/// without it would leave `pdftoppm` running against a temp directory that is
+/// removed underneath it.
+async fn run_rasteriser(
+    mut command: Command,
+    binary: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, ApiError> {
+    command.kill_on_drop(true);
+    tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| rasteriser_timeout(binary, timeout))?
+        .map_err(|err| rasteriser_unavailable(binary, &err))
+}
+
+/// Does a `pages: null` PDF have more pages than the cap?
+///
+/// One 1-dpi render of page `max + 1` answers it. Rendering at 1 dpi keeps the
+/// probe cheap, and asking only for the first page past the cap means a document
+/// one page over costs one page's work instead of the whole document. A probe
+/// that fails to run at all is not a verdict: the real render reports the
+/// document's problem, with `pdftoppm`'s own diagnostic, and reports a missing
+/// rasteriser as the 503 it is.
+async fn whole_document_exceeds_cap(
+    pdf_path: &Path,
+    dir: &Path,
+    options: &RenderOptions<'_>,
+) -> Result<bool, ApiError> {
+    let probe = options.max_pages.saturating_add(1);
+    let prefix = dir.join("probe");
+    let mut command = Command::new(options.pdftoppm);
+    command
+        .arg("-r")
+        .arg("1")
+        .arg("-png")
+        .arg("-f")
+        .arg(probe.to_string())
+        .arg("-l")
+        .arg(probe.to_string())
+        .arg(pdf_path)
+        .arg(&prefix);
+    let output = run_rasteriser(command, options.pdftoppm, options.timeout).await?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(!png_outputs(dir, &prefix)?.is_empty())
+}
+
 async fn render_pdf(
     pdf: &[u8],
     pages: Option<&[u32]>,
-    pdftoppm: &Path,
+    options: &RenderOptions<'_>,
 ) -> Result<Vec<RenderedPage>, ApiError> {
     let dir = tempfile::TempDir::new()
         .map_err(|err| ApiError::internal(format!("cannot create a temporary directory: {err}")))?;
@@ -355,6 +515,16 @@ async fn render_pdf(
     tokio::fs::write(&pdf_path, pdf)
         .await
         .map_err(|err| ApiError::internal(format!("cannot stage the document: {err}")))?;
+
+    if pages.is_none() && whole_document_exceeds_cap(&pdf_path, dir.path(), options).await? {
+        return Err(ApiError::invalid_request(format!(
+            "the document has more than {} pages; send a `pages` selection of at most that many \
+             (OCR_MAX_PAGES)",
+            options.max_pages
+        ))
+        .with_code("invalid_document")
+        .with_param("pages"));
+    }
 
     let selections: Vec<Option<u32>> = match pages {
         Some(list) => list.iter().map(|page| Some(*page)).collect(),
@@ -364,7 +534,7 @@ async fn render_pdf(
     let mut out = Vec::new();
     for (slot, selection) in selections.iter().enumerate() {
         let prefix = dir.path().join(format!("page-{slot}"));
-        let mut command = Command::new(pdftoppm);
+        let mut command = Command::new(options.pdftoppm);
         command.arg("-r").arg(RENDER_DPI.to_string());
         command.arg("-png");
         if let Some(page) = selection {
@@ -373,10 +543,7 @@ async fn render_pdf(
             command.arg("-f").arg(&one).arg("-l").arg(&one);
         }
         command.arg(&pdf_path).arg(&prefix);
-        let output = command
-            .output()
-            .await
-            .map_err(|err| rasteriser_unavailable(pdftoppm, &err))?;
+        let output = run_rasteriser(command, options.pdftoppm, options.timeout).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = stderr.trim();
@@ -395,7 +562,7 @@ async fn render_pdf(
                 Some(page) => *page,
                 None => number.saturating_sub(1),
             };
-            out.push(rasterised_page(original, file, &pdf_path, pdftoppm).await?);
+            out.push(rasterised_page(original, file, &pdf_path, options).await?);
         }
     }
 
@@ -460,13 +627,13 @@ async fn rasterised_page(
     index: u32,
     path: PathBuf,
     pdf_path: &Path,
-    pdftoppm: &Path,
+    options: &RenderOptions<'_>,
 ) -> Result<RenderedPage, ApiError> {
-    let png = tokio::fs::read(&path)
+    let page = tokio::fs::read(&path)
         .await
         .map_err(|err| ApiError::internal(format!("cannot read a rendered page: {err}")))?;
-    let (width, height) = image_dimensions(&png);
-    if png.is_empty() {
+    let (width, height) = image_dimensions(&page);
+    if page.is_empty() {
         return Err(ApiError::internal("pdftoppm produced an empty page"));
     }
 
@@ -474,8 +641,8 @@ async fn rasterised_page(
     // `MAX_SIDE_PX`. Re-rendering the page at a lower dpi produces the same
     // bound without an image-manipulation dependency: the page is laid out
     // vectorially at the smaller scale rather than resampled afterwards. If the
-    // re-render fails, the 200 dpi page is still a correct OCR input, so the
-    // request does not fail over it.
+    // re-render fails or times out, the 200 dpi page is still a correct OCR
+    // input, so the request does not fail over it.
     let long_side = width.max(height);
     if long_side > MAX_SIDE_PX {
         // Round to nearest: floor() lands at 170 dpi / 1991 px where the
@@ -483,7 +650,7 @@ async fn rasterised_page(
         // the same pixels in front of the same checkpoint.
         let scaled = ((RENDER_DPI * MAX_SIDE_PX + long_side / 2) / long_side).max(1);
         let prefix = path.with_extension("scaled");
-        let mut command = Command::new(pdftoppm);
+        let mut command = Command::new(options.pdftoppm);
         command
             .arg("-r")
             .arg(scaled.to_string())
@@ -494,19 +661,20 @@ async fn rasterised_page(
             .arg(index.saturating_add(1).to_string())
             .arg(pdf_path)
             .arg(&prefix);
-        if let Ok(output) = command.output().await
+        if let Ok(output) = run_rasteriser(command, options.pdftoppm, options.timeout).await
             && output.status.success()
             && let Some((file, _)) = png_outputs(path.parent().unwrap_or(Path::new(".")), &prefix)?
                 .into_iter()
                 .next()
         {
-            let scaled_png = tokio::fs::read(&file)
+            let scaled_page = tokio::fs::read(&file)
                 .await
                 .map_err(|err| ApiError::internal(format!("cannot read a rendered page: {err}")))?;
-            let (scaled_width, scaled_height) = image_dimensions(&scaled_png);
+            let (scaled_width, scaled_height) = image_dimensions(&scaled_page);
             return Ok(RenderedPage {
                 index,
-                png: scaled_png,
+                bytes: scaled_page,
+                media_type: "image/png",
                 width: scaled_width,
                 height: scaled_height,
                 dpi: scaled,
@@ -521,7 +689,8 @@ async fn rasterised_page(
 
     Ok(RenderedPage {
         index,
-        png,
+        bytes: page,
+        media_type: "image/png",
         width,
         height,
         dpi: RENDER_DPI,
@@ -533,6 +702,14 @@ fn rasteriser_unavailable(binary: &Path, err: &std::io::Error) -> ApiError {
         "the PDF rasteriser '{}' is not runnable ({err}). Install poppler (pdftoppm) or set PDFTOPPM_BIN to its path.",
         binary.display()
     ))
+}
+
+fn rasteriser_timeout(binary: &Path, bound: Duration) -> ApiError {
+    ApiError::gateway_timeout(format!(
+        "the PDF rasteriser '{}' did not finish within {bound:?} (PDFTOPPM_TIMEOUT_SECS)",
+        binary.display()
+    ))
+    .with_code("timeout")
 }
 
 /// `PDFTOPPM_BIN` overrides the binary, for hosts where poppler is not on the
@@ -781,7 +958,8 @@ mod tests {
 
     #[test]
     fn a_data_uri_decodes_and_keeps_its_media_type() {
-        let document = decode_data_uri("application/pdf;base64,aGVsbG8=").expect("decodes");
+        let document =
+            decode_data_uri("application/pdf;base64,aGVsbG8=", MAX_IMAGE_BYTES).expect("decodes");
         assert_eq!(document.bytes, b"hello");
         assert_eq!(document.media_type, "application/pdf");
         assert!(document.is_pdf());
@@ -789,13 +967,15 @@ mod tests {
 
     #[test]
     fn a_non_base64_data_uri_is_rejected() {
-        let err = decode_data_uri("application/pdf,hello").expect_err("must reject");
+        let err =
+            decode_data_uri("application/pdf,hello", MAX_IMAGE_BYTES).expect_err("must reject");
         assert!(format!("{err:?}").contains("base64"), "{err:?}");
     }
 
     #[test]
     fn an_unsupported_data_uri_type_is_rejected() {
-        let err = decode_data_uri("text/plain;base64,aGVsbG8=").expect_err("must reject");
+        let err = decode_data_uri("text/plain;base64,aGVsbG8=", MAX_IMAGE_BYTES)
+            .expect_err("must reject");
         assert!(
             format!("{err:?}").contains("unsupported media type"),
             "{err:?}"
@@ -858,6 +1038,159 @@ mod tests {
         assert!(pages[0].data_url().starts_with("data:image/png;base64,"));
     }
 
+    #[test]
+    fn a_jpeg_document_is_labelled_jpeg() {
+        let document = LoadedDocument {
+            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+            media_type: "image/jpeg".to_owned(),
+        };
+        let pages = render_image(&document, None).expect("renders");
+        assert_eq!(pages[0].media_type, "image/jpeg");
+        assert!(pages[0].data_url().starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn a_declared_type_is_not_trusted_over_the_magic_header() {
+        // A JPEG declared as `image/png` must not reach the engine labelled PNG.
+        let document = LoadedDocument {
+            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+            media_type: "image/png".to_owned(),
+        };
+        let pages = render_image(&document, None).expect("renders");
+        assert_eq!(pages[0].media_type, "image/jpeg");
+    }
+
+    #[test]
+    fn a_page_selection_over_the_cap_is_rejected() {
+        let err = require_page_budget(Some(&[0, 1, 2]), 2).expect_err("must reject");
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("OCR_MAX_PAGES"), "{rendered}");
+        require_page_budget(Some(&[0, 1]), 2).expect("a selection at the cap is legal");
+        require_page_budget(None, 2).expect("no selection is bounded by the document probe");
+    }
+
+    #[test]
+    fn an_oversized_inline_document_is_rejected_before_decoding() {
+        // 16 encoded bytes cannot decode to 8, so the encoded-length guard
+        // refuses it without allocating the decode.
+        let err = decode_data_uri("image/png;base64,AAAAAAAAAAAAAAAA", 8).expect_err("must reject");
+        let rendered = format!("{err:?}");
+        assert!(
+            rendered.contains("larger than the 8-byte limit"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_rasteriser_times_out_and_is_killed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bin = slow_pdftoppm(dir.path());
+        let document = LoadedDocument {
+            bytes: b"%PDF-1.4 fake".to_vec(),
+            media_type: "application/pdf".to_owned(),
+        };
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_millis(150),
+            max_pages: 500,
+        };
+        let err = render(&document, Some(&[0]), &options)
+            .await
+            .expect_err("must time out");
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("did not finish"), "{rendered}");
+        assert_eq!(err.status, axum::http::StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// A rasteriser that never returns, for the timeout test.
+    fn slow_pdftoppm(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("slow-pdftoppm");
+        std::fs::write(&path, "#!/bin/bash\nsleep 30\n").expect("write the slow rasteriser");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        path
+    }
+
+    #[tokio::test]
+    async fn a_whole_document_over_the_cap_is_rejected() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bin = pdftoppm_with_pages(dir.path(), 3);
+        let document = LoadedDocument {
+            bytes: b"%PDF-1.4 fake".to_vec(),
+            media_type: "application/pdf".to_owned(),
+        };
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_secs(10),
+            max_pages: 2,
+        };
+        let err = render(&document, None, &options)
+            .await
+            .expect_err("must reject");
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("OCR_MAX_PAGES"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_document_at_the_cap_renders_every_page() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bin = pdftoppm_with_pages(dir.path(), 2);
+        let document = LoadedDocument {
+            bytes: b"%PDF-1.4 fake".to_vec(),
+            media_type: "application/pdf".to_owned(),
+        };
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_secs(10),
+            max_pages: 2,
+        };
+        let pages = render(&document, None, &options).await.expect("renders");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].index, 0);
+        assert_eq!(pages[1].index, 1);
+    }
+
+    /// A rasteriser that knows how many pages the document has, so the probe
+    /// (page `max + 1`) can answer "past the end" the way poppler does.
+    fn pdftoppm_with_pages(dir: &Path, pages: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(dir.join("pages"), pages.to_string()).expect("write the page count");
+        let path = dir.join("paged-pdftoppm");
+        std::fs::write(
+            &path,
+            r#"#!/bin/bash
+set -eu
+dir=$(cd "$(dirname "$0")" && pwd)
+pages=$(cat "$dir/pages")
+first=1
+last=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f) first="$2"; shift 2 ;;
+    -l) last="$2"; shift 2 ;;
+    -r) shift 2 ;;
+    -png) shift ;;
+    *) prefix="$1"; shift ;;
+  esac
+done
+emit() {
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x03' > "${prefix}-$1.png"
+}
+if [ -z "$last" ]; then
+  n=1
+  while [ "$n" -le "$pages" ]; do emit "$n"; n=$((n+1)); done
+elif [ "$first" -le "$pages" ]; then
+  emit "$first"
+fi
+"#,
+        )
+        .expect("write the paged rasteriser");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        path
+    }
+
     /// A PNG header the dimension reader accepts; the bytes are never decoded.
     fn png_header(width: u32, height: u32) -> Vec<u8> {
         let mut png = Vec::new();
@@ -906,7 +1239,12 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x03' >
             bytes: b"%PDF-1.4 fake".to_vec(),
             media_type: "application/pdf".to_owned(),
         };
-        let pages = render(&document, Some(&[0, 1]), &bin)
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_secs(10),
+            max_pages: 500,
+        };
+        let pages = render(&document, Some(&[0, 1]), &options)
             .await
             .expect("renders");
         assert_eq!(pages.len(), 2);
@@ -915,6 +1253,7 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x03' >
         assert_eq!(pages[0].width, 4);
         assert_eq!(pages[0].height, 3);
         assert_eq!(pages[0].dpi, RENDER_DPI);
+        assert_eq!(pages[0].media_type, "image/png");
     }
 
     #[tokio::test]
@@ -923,7 +1262,12 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x03' >
             bytes: b"%PDF-1.4 fake".to_vec(),
             media_type: "application/pdf".to_owned(),
         };
-        let err = render(&document, None, Path::new("definitely-not-pdftoppm"))
+        let options = RenderOptions {
+            pdftoppm: Path::new("definitely-not-pdftoppm"),
+            timeout: Duration::from_secs(10),
+            max_pages: 500,
+        };
+        let err = render(&document, None, &options)
             .await
             .expect_err("must fail");
         let rendered = format!("{err:?}");

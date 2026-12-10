@@ -39,6 +39,14 @@ use super::AppState;
 /// Characters the engine accepts in one synthesis request.
 pub const MAX_SPEECH_INPUT_CHARS: usize = 4096;
 
+/// Total characters `/v1/audio/speech` accepts in one request.
+///
+/// Chunking ([`CHUNK_TARGET_CHARS`]) divides the work into engine-sized pieces
+/// but does not bound the total, so without this a single request could occupy
+/// the engine for as long as the client likes. This is the same ceiling the
+/// legacy narration contract already enforces (`tts_compat::MAX_TEXT_CHARS`).
+pub const MAX_SPEECH_TOTAL_CHARS: usize = 10_000;
+
 /// Phonemes the engine accepts in one synthesis request.
 pub const MAX_SPEECH_PHONEMES: usize = 510;
 
@@ -97,6 +105,18 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+
+    // Bound the total before any synthesis. One request is many engine calls
+    // (one per chunk), and nothing else in the path caps how many.
+    let total_chars = input.chars().count();
+    if total_chars > MAX_SPEECH_TOTAL_CHARS {
+        return ApiError::invalid_request(format!(
+            "input is {total_chars} characters; at most {MAX_SPEECH_TOTAL_CHARS} are accepted"
+        ))
+        .with_code("input_too_long")
+        .with_param("input")
+        .into_response();
+    }
 
     // The engine requires `model` and validates nothing about it, while this
     // server's contract is that the served checkpoint names itself. Inject it

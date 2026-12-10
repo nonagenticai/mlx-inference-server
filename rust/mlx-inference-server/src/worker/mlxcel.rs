@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
@@ -55,6 +55,13 @@ pub const MAX_PORT_CONFLICTS: u32 = 30;
 /// reranking a long document set is seconds, not minutes; a hung worker must
 /// free the connection rather than pin it until the client gives up.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Events buffered between the engine reader and the HTTP body.
+///
+/// Bounded, so a consumer that stops reading (a stalled client) applies TCP
+/// backpressure to the engine instead of letting the buffer grow without limit.
+/// 64 events is a few seconds of tokens at the estate's rates.
+pub const STREAM_CHANNEL_CAPACITY: usize = 64;
 
 /// How long a forwarded capability may take on this configuration.
 ///
@@ -138,6 +145,14 @@ pub struct MlxcelConfig {
     pub health_interval: Duration,
     /// Consecutive failed probes before the engine is declared down.
     pub health_failures: u32,
+    /// Time-to-headers budget for one chat generation.
+    pub generate_timeout: Duration,
+    /// Total budget for one `/tokenize` call.
+    pub tokenize_timeout: Duration,
+    /// Grace a wedged engine gets after the watchdog's SIGTERM before SIGKILL.
+    pub watchdog_kill: Duration,
+    /// Grace the engine gets on a process shutdown (its own drain, 30 s).
+    pub stop_timeout: Duration,
 }
 
 impl MlxcelConfig {
@@ -193,6 +208,10 @@ impl MlxcelConfig {
             spawn: config.mlxcel_spawn,
             health_interval: config.mlxcel_health_interval,
             health_failures: config.mlxcel_health_failures,
+            generate_timeout: config.mlxcel_generate_timeout,
+            tokenize_timeout: config.mlxcel_tokenize_timeout,
+            watchdog_kill: config.mlxcel_watchdog_kill,
+            stop_timeout: config.mlxcel_stop_timeout,
         })
     }
 
@@ -214,6 +233,10 @@ impl MlxcelConfig {
             spawn: false,
             health_interval: Duration::from_millis(50),
             health_failures: 2,
+            generate_timeout: crate::config::DEFAULT_MLXCEL_GENERATE_TIMEOUT,
+            tokenize_timeout: crate::config::DEFAULT_MLXCEL_TOKENIZE_TIMEOUT,
+            watchdog_kill: Duration::from_millis(200),
+            stop_timeout: Duration::from_secs(2),
         }
     }
 
@@ -244,9 +267,49 @@ pub struct MlxcelWorker {
     client: reqwest::Client,
     status: Mutex<WorkerStatus>,
     child_pid: Arc<Mutex<Option<u32>>>,
+    /// The generation of the child currently being supervised. `0` means no
+    /// child. A stop request names a generation, so a request that outlives its
+    /// child can never hit the replacement.
+    generation: Arc<AtomicU64>,
+    /// The generation a stop was requested for. `0` means none.
+    stop_generation: Arc<AtomicU64>,
+    /// Ping to the supervisor: "look at `stop_generation`".
+    stop: Arc<Notify>,
+    /// The supervisor has finished for good (every return path signals this).
+    done: Arc<Notify>,
     cancel: Arc<CancelRegistry>,
     next_id: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+/// Signal the supervisor's completion on every return path.
+struct DoneGuard(Arc<Notify>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Stop one child: SIGTERM, wait `grace`, then SIGKILL.
+///
+/// Only the supervisor (the task that owns the `Child`) calls this, which is
+/// what stops a stale stop request from signalling a recycled pid.
+async fn stop_child(child: &mut tokio::process::Child, grace: Duration) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        tracing::info!(pid, "asked the mlxcel sidecar to stop");
+    }
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        tracing::error!("mlxcel sidecar did not exit within {grace:?}; killed");
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 impl MlxcelWorker {
@@ -258,6 +321,10 @@ impl MlxcelWorker {
             client: reqwest::Client::new(),
             status: Mutex::new(WorkerStatus::Connecting),
             child_pid: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
+            stop_generation: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(Notify::new()),
+            done: Arc::new(Notify::new()),
             cancel: Arc::new(CancelRegistry {
                 in_flight: Mutex::new(HashMap::new()),
             }),
@@ -274,64 +341,103 @@ impl MlxcelWorker {
         worker
     }
 
-    /// Stop the supervised child. Called from the process shutdown path so an
-    /// exit does not orphan a process holding 20 GB of model memory.
+    /// Ask supervision to stop the current child, for good.
+    ///
+    /// Called from the process shutdown path so an exit does not orphan a
+    /// process holding 20 GB of model memory.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.request_child_stop();
     }
 
-    /// Stop the child and wait up to `timeout` for it to exit, then kill it.
+    /// Stop the child and wait up to `timeout` for supervision to finish, then
+    /// kill whatever is left.
     ///
     /// The engine drains live responses for 30 s on SIGTERM (its own default),
     /// so this is the bound the front server gives it before SIGKILL.
     pub async fn shutdown_and_wait(&self, timeout: Duration) {
         self.shutdown();
-        if lock(&self.child_pid).is_none() {
+        if !self.cfg.spawn {
             return;
         }
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if lock(&self.child_pid).is_none() {
-                tracing::info!("mlxcel sidecar stopped");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait for the supervisor rather than the pid: the supervisor may be
+        // between children (pid `None`) exactly when a restart is committed,
+        // and returning early there would orphan the child it is about to own.
+        let bound = timeout.saturating_add(self.cfg.watchdog_kill);
+        if tokio::time::timeout(bound, self.done.notified())
+            .await
+            .is_ok()
+        {
+            tracing::info!("mlxcel sidecar stopped");
+            return;
         }
         if let Some(pid) = *lock(&self.child_pid) {
             #[cfg(unix)]
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
-            tracing::error!(pid, "mlxcel sidecar did not exit in time; killed");
+            tracing::error!(
+                pid,
+                "mlxcel supervision did not finish in time; killed the child"
+            );
         }
     }
 
-    /// Ask the child to stop without setting the process-wide shutdown flag, so
-    /// the supervisor treats the exit as a crash and restarts it.
+    /// Name the current child as the one to stop.
+    ///
+    /// The watchdog calls this; the supervisor decides whether to act on it.
+    /// Without `shutdown`, the supervisor restarts the child afterwards.
     fn request_child_stop(&self) {
-        if let Some(pid) = *lock(&self.child_pid) {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
-            tracing::info!(pid, "asked the mlxcel sidecar to stop");
+        let generation = self.generation.load(Ordering::SeqCst);
+        if generation == 0 {
+            return;
         }
+        self.stop_generation.store(generation, Ordering::SeqCst);
+        self.stop.notify_one();
     }
 
     fn set_status(&self, status: WorkerStatus) {
         *lock(&self.status) = status;
     }
 
-    fn set_child_pid(&self, pid: Option<u32>) {
-        *lock(&self.child_pid) = pid;
+    /// Register a newly spawned child and give it a fresh generation.
+    fn register_child(&self, pid: u32) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&self.child_pid) = Some(pid);
+        generation
+    }
+
+    /// Retire the current child. Called before anything that could block, so a
+    /// `/health` reader never sees a pid that is gone.
+    fn clear_child(&self) {
+        *lock(&self.child_pid) = None;
+        self.generation.store(0, Ordering::SeqCst);
+        self.stop_generation.store(0, Ordering::SeqCst);
+    }
+
+    /// Was a stop requested for `generation`?
+    fn stop_requested_for(&self, generation: u64) -> bool {
+        self.stop_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// The grace a child gets, chosen by who asked: a process shutdown lets the
+    /// engine drain (its own 30 s), a watchdog restart gets the shorter bound.
+    fn stop_grace(&self) -> Duration {
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.cfg.stop_timeout
+        } else {
+            self.cfg.watchdog_kill
+        }
     }
 
     fn spawn_supervisor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
+        let done = Arc::clone(&worker.done);
         tokio::spawn(async move {
+            // `shutdown_and_wait` waits on this, not on the pid: a supervisor
+            // between children has no pid, and returning early there would
+            // orphan the child it is about to own.
+            let _done = DoneGuard(done);
             let mut backoff = Duration::from_millis(250);
             let mut startup_failures: u32 = 0;
             let mut port_conflicts: u32 = 0;
@@ -390,39 +496,134 @@ impl MlxcelWorker {
                         continue;
                     }
                 };
-                worker.set_child_pid(child.id());
+                let generation = match child.id() {
+                    Some(pid) => worker.register_child(pid),
+                    None => {
+                        // Gone before it could be registered: the next loop
+                        // iteration's spawn attempt reports it.
+                        startup_failures += 1;
+                        if startup_failures >= MAX_STARTUP_FAILURES {
+                            return;
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                };
                 tracing::info!(
                     bin = %worker.cfg.bin.display(),
                     port = worker.cfg.port,
                     model = worker.cfg.model_path.as_deref().unwrap_or(""),
                     image_model = worker.cfg.image_model.as_deref().unwrap_or(""),
+                    generation,
                     "mlxcel sidecar starting"
                 );
 
-                let ready = tokio::select! {
-                    result = worker.wait_ready() => result,
-                    status = child.wait() => Err(WorkerError::Unavailable(format!(
-                        "mlxcel sidecar exited during startup: {status:?}"
-                    ))),
+                // A shutdown that arrived between the loop-top check and the
+                // registration named no generation (`request_child_stop` had
+                // none to name), so it left no permit to consume. Honour the
+                // flag here or the supervisor would keep a child alive while
+                // the process is trying to exit.
+                if worker.shutdown.load(Ordering::SeqCst) {
+                    worker.clear_child();
+                    stop_child(&mut child, worker.stop_grace()).await;
+                    worker.set_status(WorkerStatus::Down {
+                        since: SystemTime::now(),
+                        reason: "supervision stopped during startup".to_owned(),
+                    });
+                    return;
+                }
+
+                // Wait for readiness, but react to a stop request that names
+                // THIS child. A request aimed at a previous generation is
+                // ignored: signalling the replacement is the restart-thrash bug.
+                let mut ready_fut = std::pin::pin!(worker.wait_ready());
+                enum Startup {
+                    Ready,
+                    Exited(std::io::Result<std::process::ExitStatus>),
+                    Failed(WorkerError),
+                    Stop,
+                }
+                let startup = loop {
+                    tokio::select! {
+                        result = &mut ready_fut => break match result {
+                            Ok(()) => Startup::Ready,
+                            Err(err) => Startup::Failed(err),
+                        },
+                        status = child.wait() => break Startup::Exited(status),
+                        _ = worker.stop.notified() => {
+                            if worker.stop_requested_for(generation) {
+                                break Startup::Stop;
+                            }
+                        }
+                    }
                 };
 
-                match ready {
-                    Ok(()) => {
+                match startup {
+                    Startup::Ready => {
                         startup_failures = 0;
                         worker.set_status(WorkerStatus::Up);
                         tracing::info!(port = worker.cfg.port, "mlxcel sidecar ready");
                         backoff = Duration::from_millis(250);
-                        let status = child.wait().await;
-                        worker.set_child_pid(None);
+                        let requested = loop {
+                            tokio::select! {
+                                status = child.wait() => break Some(status),
+                                _ = worker.stop.notified() => {
+                                    if worker.stop_requested_for(generation) {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        // Retire the child before anything that can block, so a
+                        // `/health` reader never sees a pid that is gone.
+                        worker.clear_child();
+                        match requested {
+                            Some(status) => {
+                                worker.set_status(WorkerStatus::Down {
+                                    since: SystemTime::now(),
+                                    reason: format!("mlxcel sidecar exited: {status:?}"),
+                                });
+                                tracing::warn!(?status, "mlxcel sidecar exited");
+                            }
+                            None => {
+                                stop_child(&mut child, worker.stop_grace()).await;
+                                worker.set_status(WorkerStatus::Down {
+                                    since: SystemTime::now(),
+                                    reason: "supervision stopped the sidecar".to_owned(),
+                                });
+                            }
+                        }
+                        if worker.shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                    Startup::Exited(status) => {
+                        worker.clear_child();
+                        startup_failures += 1;
                         worker.set_status(WorkerStatus::Down {
                             since: SystemTime::now(),
-                            reason: format!("mlxcel sidecar exited: {status:?}"),
+                            reason: format!("mlxcel sidecar exited during startup: {status:?}"),
                         });
-                        tracing::warn!(?status, "mlxcel sidecar exited");
+                        tracing::warn!(
+                            ?status,
+                            failures = startup_failures,
+                            "mlxcel sidecar exited during startup"
+                        );
+                        if startup_failures >= MAX_STARTUP_FAILURES {
+                            tracing::error!(
+                                failures = startup_failures,
+                                "giving up on the mlxcel sidecar"
+                            );
+                            return;
+                        }
                     }
-                    Err(err) => {
-                        let _ = child.kill().await;
-                        worker.set_child_pid(None);
+                    Startup::Failed(err) => {
+                        worker.clear_child();
+                        // A stop during startup kills at once; an ordinary
+                        // readiness failure gets the same kill-at-once path the
+                        // supervisor always used.
+                        stop_child(&mut child, Duration::ZERO).await;
                         startup_failures += 1;
                         worker.set_status(WorkerStatus::Down {
                             since: SystemTime::now(),
@@ -441,6 +642,18 @@ impl MlxcelWorker {
                             return;
                         }
                     }
+                    Startup::Stop => {
+                        worker.clear_child();
+                        let grace = worker.stop_grace();
+                        stop_child(&mut child, grace).await;
+                        worker.set_status(WorkerStatus::Down {
+                            since: SystemTime::now(),
+                            reason: "supervision stopped the sidecar during startup".to_owned(),
+                        });
+                        if worker.shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
                 }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -456,7 +669,10 @@ impl MlxcelWorker {
     /// only `child.wait()`, which a wedged process never returns.
     ///
     /// On the failure threshold the status becomes `Down` and, for a spawned
-    /// child, SIGTERM is sent so the supervisor's own exit path restarts it.
+    /// child, a stop is requested. The supervisor owns the `Child`, so it is the
+    /// only task that signals it: it tries SIGTERM, waits the watchdog's grace,
+    /// then SIGKILLs, and restarts — a child that ignores SIGTERM can no longer
+    /// wedge the worker forever.
     fn spawn_monitor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
         tokio::spawn(async move {
@@ -770,22 +986,32 @@ impl Worker for MlxcelWorker {
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
-        let body = chat_body(&req, &self.cfg.model_id);
-        let response = self
-            .post_chat(body)?
-            .send()
+        let request = self.post_chat(chat_body(&req, &self.cfg.model_id))?;
+        // Time-to-headers only. The engine streams the body after the headers,
+        // and reqwest's own builder timeout would cover the body too, cutting a
+        // legitimate long generation short.
+        let response = tokio::time::timeout(self.cfg.generate_timeout, request.send())
             .await
+            .map_err(|_| {
+                WorkerError::Unavailable(format!(
+                    "mlxcel did not answer within {:?} (MLXCEL_GENERATE_TIMEOUT_SECS)",
+                    self.cfg.generate_timeout
+                ))
+            })?
             .map_err(|err| WorkerError::Unavailable(format!("mlxcel request failed: {err}")))?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        // Bounded: a consumer that stops reading (a stalled client) then applies
+        // TCP backpressure to the engine instead of growing this buffer without
+        // limit.
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let cancel = Arc::clone(&self.cancel);
         let child_pid = Arc::clone(&self.child_pid);
         let status_code = response.status();
         let task = tokio::spawn(async move {
             if !status_code.is_success() {
                 let error = response_error(response).await;
-                let _ = tx.send(WorkerEvent::Error(error));
+                let _ = tx.send(WorkerEvent::Error(error)).await;
                 lock(&cancel.in_flight).remove(&id);
                 return;
             }
@@ -809,21 +1035,29 @@ impl Worker for MlxcelWorker {
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
-        let response = self
-            .post_tokenize(json!({ "content": content }))?
-            .send()
-            .await
-            .map_err(|err| WorkerError::Unavailable(format!("mlxcel /tokenize failed: {err}")))?;
-        let status = response.status();
+        let request = self.post_tokenize(json!({ "content": content }))?;
+        // `/tokenize` is a metadata call: the whole exchange (headers and body)
+        // is bounded, unlike a generation's stream.
+        let (status, body) = tokio::time::timeout(self.cfg.tokenize_timeout, async {
+            let response = request.send().await?;
+            let status = response.status();
+            let body = response.text().await?;
+            Ok::<_, reqwest::Error>((status, body))
+        })
+        .await
+        .map_err(|_| {
+            WorkerError::Unavailable(format!(
+                "mlxcel /tokenize did not answer within {:?} (MLXCEL_TOKENIZE_TIMEOUT_SECS)",
+                self.cfg.tokenize_timeout
+            ))
+        })?
+        .map_err(|err| WorkerError::Unavailable(format!("mlxcel /tokenize failed: {err}")))?;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             return Err(WorkerError::Protocol(format!(
                 "mlxcel /tokenize returned {status}: {body}"
             )));
         }
-        let body: Value = response
-            .json()
-            .await
+        let body: Value = serde_json::from_str(&body)
             .map_err(|err| WorkerError::Protocol(format!("mlxcel /tokenize: {err}")))?;
         body.get("tokens")
             .and_then(Value::as_array)
@@ -993,7 +1227,7 @@ async fn response_error(response: reqwest::Response) -> ApiError {
 async fn stream_response(
     id: u64,
     response: reqwest::Response,
-    tx: mpsc::UnboundedSender<WorkerEvent>,
+    tx: mpsc::Sender<WorkerEvent>,
     cancel: Arc<CancelRegistry>,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) {
@@ -1014,9 +1248,11 @@ async fn stream_response(
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(err) => {
-                let _ = tx.send(WorkerEvent::Error(ApiError::service_unavailable(format!(
-                    "mlxcel stream failed: {err}"
-                ))));
+                let _ = tx
+                    .send(WorkerEvent::Error(ApiError::service_unavailable(format!(
+                        "mlxcel stream failed: {err}"
+                    ))))
+                    .await;
                 lock(&cancel.in_flight).remove(&id);
                 return;
             }
@@ -1052,9 +1288,11 @@ async fn stream_response(
             let event = match String::from_utf8(event) {
                 Ok(event) => event,
                 Err(err) => {
-                    let _ = tx.send(WorkerEvent::Error(ApiError::internal(format!(
-                        "mlxcel sent invalid UTF-8 in an SSE frame: {err}"
-                    ))));
+                    let _ = tx
+                        .send(WorkerEvent::Error(ApiError::internal(format!(
+                            "mlxcel sent invalid UTF-8 in an SSE frame: {err}"
+                        ))))
+                        .await;
                     lock(&cancel.in_flight).remove(&id);
                     return;
                 }
@@ -1071,9 +1309,11 @@ async fn stream_response(
                 let frame: Value = match serde_json::from_str(data) {
                     Ok(frame) => frame,
                     Err(err) => {
-                        let _ = tx.send(WorkerEvent::Error(ApiError::internal(format!(
-                            "mlxcel sent a malformed SSE frame: {err}"
-                        ))));
+                        let _ = tx
+                            .send(WorkerEvent::Error(ApiError::internal(format!(
+                                "mlxcel sent a malformed SSE frame: {err}"
+                            ))))
+                            .await;
                         lock(&cancel.in_flight).remove(&id);
                         return;
                     }
@@ -1083,7 +1323,9 @@ async fn stream_response(
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("mlxcel generation failed");
-                    let _ = tx.send(WorkerEvent::Error(ApiError::internal(message)));
+                    let _ = tx
+                        .send(WorkerEvent::Error(ApiError::internal(message)))
+                        .await;
                     lock(&cancel.in_flight).remove(&id);
                     return;
                 }
@@ -1102,7 +1344,7 @@ async fn stream_response(
                                 field: DeltaField::ReasoningContent,
                                 text: text.to_owned(),
                             };
-                            if tx.send(event).is_err() {
+                            if tx.send(event).await.is_err() {
                                 lock(&cancel.in_flight).remove(&id);
                                 return;
                             }
@@ -1119,7 +1361,7 @@ async fn stream_response(
                                 field: DeltaField::Content,
                                 text: text.to_owned(),
                             };
-                            if tx.send(event).is_err() {
+                            if tx.send(event).await.is_err() {
                                 lock(&cancel.in_flight).remove(&id);
                                 return;
                             }
@@ -1138,7 +1380,7 @@ async fn stream_response(
                             let event = WorkerEvent::ToolCallDeltas {
                                 calls: Value::Array(normalize_tool_calls(calls)),
                             };
-                            if tx.send(event).is_err() {
+                            if tx.send(event).await.is_err() {
                                 lock(&cancel.in_flight).remove(&id);
                                 return;
                             }
@@ -1162,9 +1404,11 @@ async fn stream_response(
     }
 
     if !saw_done {
-        let _ = tx.send(WorkerEvent::Error(ApiError::service_unavailable(
-            "mlxcel stream ended before [DONE]",
-        )));
+        let _ = tx
+            .send(WorkerEvent::Error(ApiError::service_unavailable(
+                "mlxcel stream ended before [DONE]",
+            )))
+            .await;
         lock(&cancel.in_flight).remove(&id);
         return;
     }
@@ -1179,11 +1423,13 @@ async fn stream_response(
         .as_ref()
         .copied()
         .and_then(lifetime_peak_gib);
-    let _ = tx.send(WorkerEvent::Done {
-        finish_reason,
-        usage,
-        peak_memory_gb,
-    });
+    let _ = tx
+        .send(WorkerEvent::Done {
+            finish_reason,
+            usage,
+            peak_memory_gb,
+        })
+        .await;
     lock(&cancel.in_flight).remove(&id);
 }
 

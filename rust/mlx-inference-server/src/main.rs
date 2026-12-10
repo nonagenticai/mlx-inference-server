@@ -47,6 +47,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env(&env)?;
     mlx_inference_server::logging::init_tracing(&config.log_level);
 
+    // Bind before the engine is spawned: a busy port is a routine startup
+    // failure, and paying for a 20 GB model load (then unwinding it) to discover
+    // it is waste the old order invited.
+    let addr = config.bind_addr();
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "mlx-inference-server listening");
+
     // Returns immediately: a cold model load takes minutes, and /health must
     // answer while it happens.
     let mlxcel = MlxcelConfig::from_config(&config)?;
@@ -65,10 +72,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker: Arc<dyn Worker> = worker;
 
     let app = router(AppState::new(config.clone(), worker));
-
-    let addr = config.bind_addr();
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(%addr, "mlx-inference-server listening");
 
     // Phase 1: stop accepting and let in-flight responses finish, bounded by
     // SHUTDOWN_GRACE_SECS. Phase 2: stop the engine and wait for it to exit.
@@ -99,16 +102,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // so it is awaited inside a pinned async block a `select!` can poll.
     let serve = async move { serve.await };
     tokio::pin!(serve);
-    tokio::select! {
-        result = &mut serve => result?,
+    let serve_result: std::io::Result<()> = tokio::select! {
+        result = &mut serve => result,
         _ = async { let _ = deadline_rx.await; } => {
-            tracing::warn!(?grace, "shutdown drain deadline reached; cutting remaining connections");
+            tracing::warn!(
+                ?grace,
+                "shutdown drain deadline reached; stopping the engine under the remaining responses"
+            );
+            // Stopping the engine is what actually ends the streams: the engine
+            // closes their bodies. Draining the serve future afterwards is
+            // bounded by the engine's own stop budget, so the process exits
+            // inside the documented window instead of logging a cut it never
+            // made.
+            shutdown_handle.shutdown();
+            match tokio::time::timeout(config.mlxcel_stop_timeout, &mut serve).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        "connections did not finish after the engine stopped; dropping them"
+                    );
+                    Ok(())
+                }
+            }
         }
-    }
+    };
 
+    // Cleanup runs on the error path too: a serve failure must not orphan the
+    // engine child.
     shutdown_handle
         .shutdown_and_wait(config.mlxcel_stop_timeout)
         .await;
+    serve_result?;
     Ok(())
 }
 
