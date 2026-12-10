@@ -32,23 +32,20 @@ async fn models() -> Json<Value> {
 }
 
 async fn chat(State(_engine): State<Engine>) -> Response {
-    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
-        Ok(axum::body::Bytes::from_static(
+    // `(delay_ms, bytes)`: the second frame is written after the signal lands.
+    let script: Vec<(u64, &'static [u8])> = vec![
+        (
+            0,
             b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"},\"finish_reason\":null}]}\n\n",
-        )),
-        // A gap long enough that the signal lands between the two frames.
-        Err(std::io::Error::other("placeholder")),
+        ),
+        (
+            1200,
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ),
     ];
-    let stream = tokio_stream::iter(chunks).then(|chunk| async move {
-        match chunk {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
-                Ok(axum::body::Bytes::from_static(
-                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                ))
-            }
-        }
+    let stream = tokio_stream::iter(script).then(|(delay_ms, bytes)| async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(bytes))
     });
     Response::builder()
         .status(StatusCode::OK)
