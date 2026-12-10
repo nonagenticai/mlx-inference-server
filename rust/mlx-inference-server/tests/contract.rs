@@ -1,11 +1,17 @@
-//! Replay the frozen HTTP/SSE contract against a live server.
+//! Replay the frozen HTTP/SSE contract against a server.
 //!
 //! The goldens in `tests/contract/golden/` were captured from the Python
 //! reference server before the Rust port and are the contract's single source
 //! of truth. This test replaces `scripts/parity.py --against-goldens`: it is
 //! the same comparison, without a Python toolchain in the loop.
 //!
-//! It needs a live server with a loaded model, so it is `#[ignore]`d:
+//! Two replays share one comparison:
+//!
+//! - [`the_frozen_goldens_replay_against_a_canned_engine`] runs in CI. The real
+//!   router is served against a canned engine that emits the frame *kinds* the
+//!   contract pins, so every change is checked against the goldens.
+//! - [`contract_matches_the_frozen_goldens`] is the manual check against a real
+//!   model, because sampled text is the model's and only its shape is pinned:
 //!
 //! ```text
 //! ./scripts/serve_rust.sh &

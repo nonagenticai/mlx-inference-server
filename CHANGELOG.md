@@ -62,6 +62,33 @@ All notable changes to this project are documented here. The format follows
   model, admission and supervision variables. A `NOTICE` file now carries the MLX (Apple, MIT)
   and mlxcel (Lablup, Apache-2.0) attribution the README referenced.
 
+### Bounded (unreleased)
+
+- `/v1/ocr` sends an image document with the media type its bytes are. A JPEG uploaded to a
+  `document_url`/`image_url` was forwarded to the engine labelled `data:image/png`.
+- `/v1/ocr` is bounded four ways: an inline `data:` document is capped at the same 20 MB the
+  fetched path already used, `OCR_MAX_PAGES` (500, matching `STRATA_INGEST_MAX_PDF_PAGES`) caps
+  the pages one request may OCR — a `pages: null` PDF is refused by a one-page probe past the cap
+  before anything is rendered — each `pdftoppm` run is killed at `PDFTOPPM_TIMEOUT_SECS`, and one
+  page's generation is bounded by `OCR_PAGE_TIMEOUT_SECS`.
+- `/v1/audio/speech` caps total input at 10 000 characters, the same bound the legacy
+  `/api/tts/synthesize` contract already enforced.
+- Engine calls are bounded: `MLXCEL_GENERATE_TIMEOUT_SECS` bounds time-to-headers for a
+  generation (the stream body is not cut) and `MLXCEL_TOKENIZE_TIMEOUT_SECS` bounds `/tokenize`.
+  The engine-event channel is bounded, so a consumer that stops reading applies backpressure
+  instead of growing memory without limit.
+- Supervision: only the task that owns the engine `Child` signals it. The health watchdog now
+  requests a generation-tagged stop; the supervisor SIGTERMs, waits
+  `MLXCEL_WATCHDOG_KILL_SECS` (or `MLXCEL_STOP_TIMEOUT_SECS` on a process shutdown), then
+  SIGKILLs and restarts. An engine that ignores SIGTERM was previously never restarted.
+  `shutdown_and_wait` waits for the supervisor rather than for a pid that is `None` between
+  children, and a stop request that outlives its child can no longer hit the replacement.
+- Shutdown: the listener binds before the engine is spawned, the engine's stop path runs on a
+  serve error too, and the drain deadline now stops the engine so the remaining streams actually
+  end within the bound.
+- The 29 frozen contract goldens replay in CI against a canned engine; the replay body is shared
+  with the manual live-server check.
+
 
 ## [0.1.0] - 2026-11-13
 

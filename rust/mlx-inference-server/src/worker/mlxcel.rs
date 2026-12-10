@@ -519,6 +519,21 @@ impl MlxcelWorker {
                     "mlxcel sidecar starting"
                 );
 
+                // A shutdown that arrived between the loop-top check and the
+                // registration named no generation (`request_child_stop` had
+                // none to name), so it left no permit to consume. Honour the
+                // flag here or the supervisor would keep a child alive while
+                // the process is trying to exit.
+                if worker.shutdown.load(Ordering::SeqCst) {
+                    worker.clear_child();
+                    stop_child(&mut child, worker.stop_grace()).await;
+                    worker.set_status(WorkerStatus::Down {
+                        since: SystemTime::now(),
+                        reason: "supervision stopped during startup".to_owned(),
+                    });
+                    return;
+                }
+
                 // Wait for readiness, but react to a stop request that names
                 // THIS child. A request aimed at a previous generation is
                 // ignored: signalling the replacement is the restart-thrash bug.

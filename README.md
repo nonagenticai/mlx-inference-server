@@ -154,11 +154,17 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_HEALTH_FAILURES` | `3` | Consecutive failed probes before the engine is declared down |
 | `SHUTDOWN_GRACE_SECS` | `30` | In-flight responses may finish this long after SIGTERM |
 | `MLXCEL_STOP_TIMEOUT_SECS` | `35` | Engine must exit this long after SIGTERM, else SIGKILL |
+| `MLXCEL_WATCHDOG_KILL_SECS` | `10` | A watchdog restart waits this long after SIGTERM, then SIGKILLs |
+| `MLXCEL_GENERATE_TIMEOUT_SECS` | `60` | Budget on time-to-headers for a chat generation (the stream itself is not cut) |
+| `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
 | `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
 | `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |
+| `OCR_MAX_PAGES` | `500` | Pages one `/v1/ocr` request may OCR (matches `STRATA_INGEST_MAX_PDF_PAGES`) |
+| `PDFTOPPM_TIMEOUT_SECS` | `60` | One rasteriser run is killed after this long |
+| `OCR_PAGE_TIMEOUT_SECS` | `180` | Budget on one page's OCR generation |
 | `AUTH_ENABLED` | `true` | JWT authentication on/off |
 | `API_KEY` | — | Optional static bearer for the `/v1` surface |
 | `JWT_PUBLIC_KEY` / `JWT_PUBLIC_KEY_PATH` | — | RS256 public key, inline or file |
