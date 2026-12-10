@@ -65,6 +65,7 @@ async fn generate_gives_up_when_the_engine_never_sends_headers() {
     );
 
     let started = std::time::Instant::now();
+    // `expect_err` needs `GenerateStream: Debug`; `err()` does not.
     let err = worker
         .generate(GenerateRequest {
             model: Some("test-model".to_owned()),
@@ -72,7 +73,8 @@ async fn generate_gives_up_when_the_engine_never_sends_headers() {
             params: GenerateParams::default(),
         })
         .await
-        .expect_err("a silent engine must fail the request");
+        .err()
+        .expect("a silent engine must fail the request");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the bound fired ({:?})",

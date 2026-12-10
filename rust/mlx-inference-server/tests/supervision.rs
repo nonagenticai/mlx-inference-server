@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mlx_inference_server::config::Config;
+use mlx_inference_server::worker::Worker;
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 
 fn free_port() -> u16 {

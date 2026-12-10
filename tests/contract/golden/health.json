@@ -17,7 +17,10 @@
       ],
       "default_model": "mlx-community/AREX-2-6bit",
       "timestamp": "TS-NORM",
-      "system_fingerprint": "fp-NORM"
+      "system_fingerprint": "fp-NORM",
+      "capabilities": {
+        "chat": "up"
+      }
     }
   }
 }

@@ -592,7 +592,7 @@ async fn replay_against(base: &str) -> (usize, usize) {
                 .expect("parse corpus");
         let spec = &case["request"];
 
-        let candidate = match fetch(&client, &base, spec).await {
+        let candidate = match fetch(&client, base, spec).await {
             Ok(captured) => normalise(&captured.to_json(), None),
             Err(err) => {
                 compared += 1;
@@ -626,11 +626,7 @@ async fn replay_against(base: &str) -> (usize, usize) {
         }
     }
 
-    assert!(compared > 0, "nothing was compared -- not evidence");
-    assert_eq!(
-        failures, 0,
-        "{failures} of {compared} contract case(s) differ"
-    );
+    (compared, failures)
 }
 
 /// The replay in CI: the real router against a canned engine.
