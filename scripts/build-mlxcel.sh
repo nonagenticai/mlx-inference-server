@@ -154,6 +154,18 @@ if [ "$PREBUILT" = "1" ]; then
     echo "or build on a host with a Metal toolchain: MLXCEL_PREBUILT_METALLIB=0" >&2
     exit 1
   }
+
+  # The overlay's CMake cache default names one release artifact, and CMake offers a cargo
+  # build script no channel to override it (cmake-rs ignores CMAKE_ARGS). Write the path this
+  # script just verified into that default, so the build copies the artifact it checked rather
+  # than whatever release the overlay happened to name. Idempotent: re-running rewrites the
+  # same quoted line. Measured 2026-12-10: a v0.9.0 pin with only the 0.9.0 artifact installed
+  # died in CMake on the overlay's hard-coded 0.8.1 path.
+  perl -pi -e 's{^(\s*)"[^"]*\.metallib"$}{$1"'"$METALLIB"'"}' "$OVERLAY_FILE"
+  grep -qF "\"$METALLIB\"" "$OVERLAY_FILE" || {
+    echo "could not point the metallib overlay at $METALLIB" >&2
+    exit 1
+  }
 fi
 
 # Clang-based `xcrun metal` shim — prebuilt-metallib shape only. MLX's
