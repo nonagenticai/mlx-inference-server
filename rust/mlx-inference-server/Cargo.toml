@@ -6,6 +6,13 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+# A test fixture, not a server: a fake engine the supervision tests can signal.
+# It is a bin target (not an example) so `CARGO_BIN_EXE_*` names it for the
+# integration tests.
+[[bin]]
+name = "mlxcel-test-stub"
+path = "tests/support/mlxcel_test_stub.rs"
+
 [dependencies]
 async-trait = "=0.1.92"
 axum = "=0.8.9"

@@ -541,6 +541,16 @@ fn compare_exact(reference: &Value, candidate: &Value) -> Result<(), String> {
 #[ignore = "needs a live server with the model loaded; see the module docs"]
 async fn contract_matches_the_frozen_goldens() {
     let base = std::env::var("CONTRACT_BASE").unwrap_or_else(|_| "http://127.0.0.1:8998".into());
+    let (compared, failures) = replay_against(&base).await;
+    assert!(compared > 0, "nothing was compared -- not evidence");
+    assert_eq!(
+        failures, 0,
+        "{failures} of {compared} contract case(s) differ"
+    );
+}
+
+/// Replay every golden against `base`; returns `(compared, failures)`.
+async fn replay_against(base: &str) -> (usize, usize) {
     let root = contract_root();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
@@ -615,6 +625,176 @@ async fn contract_matches_the_frozen_goldens() {
         failures, 0,
         "{failures} of {compared} contract case(s) differ"
     );
+}
+
+/// The replay in CI: the real router against a canned engine.
+///
+/// The goldens were frozen from a server with a real model behind it, so the
+/// live replay is still the manual check. This drives the same comparison with a
+/// canned engine that emits the same frame *kinds* the contract pins, so every
+/// change to the HTTP surface is checked against the frozen contract instead of
+/// against nothing.
+#[tokio::test]
+async fn the_frozen_goldens_replay_against_a_canned_engine() {
+    let engine_port = start_canned_engine().await;
+    let (worker, base) = start_front(engine_port).await;
+    assert!(
+        worker.await_up(Duration::from_secs(10)).await,
+        "the canned engine answers /health"
+    );
+
+    let (compared, failures) = replay_against(&base).await;
+    assert!(compared > 0, "nothing was compared -- not evidence");
+    assert_eq!(
+        failures, 0,
+        "{failures} of {compared} contract case(s) differ"
+    );
+}
+
+async fn canned_health() -> &'static str {
+    r#"{"status":"ok"}"#
+}
+
+async fn canned_models() -> axum::Json<Value> {
+    // `n_ctx` is pinned by the `models` golden (max_context_length 262144); the
+    // id is this server's `DEFAULT_MODEL`, not the engine's.
+    axum::Json(json!({
+        "data": [{"id": "mlx-community/AREX-2-6bit", "meta": {"n_ctx": 262144}}]
+    }))
+}
+
+async fn canned_tokenize() -> axum::Json<Value> {
+    // `anthropic_count_tokens` pins `input_tokens: 5`.
+    axum::Json(json!({"tokens": [1, 2, 3, 4, 5]}))
+}
+
+/// One chat turn, shaped by what the request asked for.
+///
+/// The front always asks the engine to stream, so every answer here is SSE. The
+/// deltas differ by kind — reasoning, tool call or text — because the frozen
+/// frame shapes pin each of them.
+async fn canned_chat(axum::Json(body): axum::Json<Value>) -> axum::response::Response {
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let thinking = body
+        .pointer("/chat_template_kwargs/enable_thinking")
+        .and_then(Value::as_bool)
+        .or_else(|| body.get("enable_thinking").and_then(Value::as_bool))
+        .unwrap_or(false);
+
+    let mut frames = vec![sse(json!({
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+    }))];
+    if thinking {
+        frames.push(sse(json!({
+            "choices": [{"index": 0, "delta": {"reasoning_content": "Thinking."}, "finish_reason": null}]
+        })));
+    }
+    if tools {
+        frames.push(sse(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_order_status", "arguments": "{\"order_id\":\"1234\"}"}
+            }]}, "finish_reason": null}]
+        })));
+        frames.push(sse(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })));
+    } else {
+        frames.push(sse(json!({
+            "choices": [{"index": 0, "delta": {"content": "Pong"}, "finish_reason": null}]
+        })));
+        frames.push(sse(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })));
+    }
+    frames.push(sse(json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })));
+    frames.push("data: [DONE]\n\n".to_owned());
+
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .body(axum::body::Body::from(frames.join("")))
+        .expect("SSE response")
+}
+
+fn sse(frame: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::to_string(&frame).expect("frame is JSON")
+    )
+}
+
+async fn start_canned_engine() -> u16 {
+    use axum::routing::{get, post};
+    let app = axum::Router::new()
+        .route("/health", get(canned_health))
+        .route("/v1/models", get(canned_models))
+        .route("/v1/chat/completions", post(canned_chat))
+        .route("/tokenize", post(canned_tokenize));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the canned engine");
+    let port = listener.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("the canned engine serves");
+    });
+    port
+}
+
+/// Serve the real router against `engine_port`; returns the worker and the base URL.
+async fn start_front(
+    engine_port: u16,
+) -> (
+    std::sync::Arc<mlx_inference_server::worker::mlxcel::MlxcelWorker>,
+    String,
+) {
+    use mlx_inference_server::config::Config;
+    use mlx_inference_server::http::{AppState, router};
+    use mlx_inference_server::worker::Worker;
+    use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
+
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (key, value) in [
+        ("AUTH_ENABLED", "false".to_owned()),
+        ("MODELS", r#"["mlx-community/AREX-2-6bit"]"#.to_owned()),
+        ("DEFAULT_MODEL", "mlx-community/AREX-2-6bit".to_owned()),
+        ("MLXCEL_CAPABILITIES", "chat".to_owned()),
+        ("MLXCEL_MODEL", "mlx-community/AREX-2-6bit".to_owned()),
+        ("MLXCEL_PORT", engine_port.to_string()),
+        ("MLXCEL_SPAWN", "false".to_owned()),
+        ("MLXCEL_HEALTH_INTERVAL_SECS", "0".to_owned()),
+        ("LOG_LEVEL", "warn".to_owned()),
+    ] {
+        env.insert(key.to_owned(), value);
+    }
+    let config = Config::from_env(&env).expect("test config is valid");
+    let worker = MlxcelWorker::start(MlxcelConfig::from_config(&config).expect("worker config"));
+    let as_worker: std::sync::Arc<dyn Worker> = worker.clone();
+    let app = router(AppState::new(config, as_worker));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the front");
+    let port = listener.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("the front serves");
+    });
+    (worker, format!("http://127.0.0.1:{port}"))
 }
 
 /// Capture a golden for every corpus entry that does not have one yet.

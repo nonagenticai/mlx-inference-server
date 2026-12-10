@@ -258,3 +258,56 @@ async fn a_worker_failure_is_reported_not_masked() {
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+fn jpeg_data_url() -> String {
+    // SOI + an APP0 marker: enough for the magic-byte sniff, and a valid base64
+    // payload for the document loader.
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg.extend_from_slice(&[0u8; 14]);
+    format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg))
+}
+
+#[tokio::test]
+async fn a_jpeg_document_is_labelled_jpeg() {
+    let worker = FakeWorker::up(clean_stream("# page"));
+    let response = post_json(
+        app(worker.clone()),
+        "/v1/ocr",
+        &json!({"document": {"type": "image_url", "image_url": jpeg_data_url()}}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let captured = worker.captured();
+    let url = captured.messages[0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .expect("the page is sent as an image");
+    assert!(
+        url.starts_with("data:image/jpeg;base64,"),
+        "the engine must be told the bytes are JPEG: {url}"
+    );
+}
+
+#[tokio::test]
+async fn a_page_selection_over_the_cap_is_rejected_before_the_engine() {
+    let mut env = HashMap::new();
+    env.insert("AUTH_ENABLED".to_owned(), "false".to_owned());
+    env.insert("OCR_MAX_PAGES".to_owned(), "2".to_owned());
+    let config = Config::from_env(&env).expect("test config is valid");
+    let worker = FakeWorker::up(clean_stream("text"));
+    let app = router(AppState::new(config, worker.clone()));
+
+    let response = post_json(
+        app,
+        "/v1/ocr",
+        &json!({
+            "document": {"type": "image_url", "image_url": png_data_url()},
+            "pages": [0, 1, 2],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("OCR_MAX_PAGES"), "{message}");
+    assert_eq!(worker.calls(), 0, "no document work before the cap check");
+}

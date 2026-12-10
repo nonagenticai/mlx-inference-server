@@ -1112,6 +1112,85 @@ mod tests {
         path
     }
 
+    #[tokio::test]
+    async fn a_whole_document_over_the_cap_is_rejected() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bin = pdftoppm_with_pages(dir.path(), 3);
+        let document = LoadedDocument {
+            bytes: b"%PDF-1.4 fake".to_vec(),
+            media_type: "application/pdf".to_owned(),
+        };
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_secs(10),
+            max_pages: 2,
+        };
+        let err = render(&document, None, &options)
+            .await
+            .expect_err("must reject");
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("OCR_MAX_PAGES"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_document_at_the_cap_renders_every_page() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bin = pdftoppm_with_pages(dir.path(), 2);
+        let document = LoadedDocument {
+            bytes: b"%PDF-1.4 fake".to_vec(),
+            media_type: "application/pdf".to_owned(),
+        };
+        let options = RenderOptions {
+            pdftoppm: &bin,
+            timeout: Duration::from_secs(10),
+            max_pages: 2,
+        };
+        let pages = render(&document, None, &options).await.expect("renders");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].index, 0);
+        assert_eq!(pages[1].index, 1);
+    }
+
+    /// A rasteriser that knows how many pages the document has, so the probe
+    /// (page `max + 1`) can answer "past the end" the way poppler does.
+    fn pdftoppm_with_pages(dir: &Path, pages: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(dir.join("pages"), pages.to_string()).expect("write the page count");
+        let path = dir.join("paged-pdftoppm");
+        std::fs::write(
+            &path,
+            r#"#!/bin/bash
+set -eu
+dir=$(cd "$(dirname "$0")" && pwd)
+pages=$(cat "$dir/pages")
+first=1
+last=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f) first="$2"; shift 2 ;;
+    -l) last="$2"; shift 2 ;;
+    -r) shift 2 ;;
+    -png) shift ;;
+    *) prefix="$1"; shift ;;
+  esac
+done
+emit() {
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x03' > "${prefix}-$1.png"
+}
+if [ -z "$last" ]; then
+  n=1
+  while [ "$n" -le "$pages" ]; do emit "$n"; n=$((n+1)); done
+elif [ "$first" -le "$pages" ]; then
+  emit "$first"
+fi
+"#,
+        )
+        .expect("write the paged rasteriser");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        path
+    }
+
     /// A PNG header the dimension reader accepts; the bytes are never decoded.
     fn png_header(width: u32, height: u32) -> Vec<u8> {
         let mut png = Vec::new();
