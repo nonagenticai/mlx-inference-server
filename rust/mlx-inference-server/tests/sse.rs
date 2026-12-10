@@ -51,7 +51,7 @@ enum Script {
     Controlled {
         generation_id: u64,
         cancel: Arc<CancelRecorder>,
-        sender: Arc<Mutex<Option<mpsc::UnboundedSender<WorkerEvent>>>>,
+        sender: Arc<Mutex<Option<mpsc::Sender<WorkerEvent>>>>,
     },
 }
 
@@ -73,7 +73,7 @@ impl Worker for SseWorker {
                 cancel,
                 sender,
             } => {
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = mpsc::channel(64);
                 *sender.lock().expect("sender slot") = Some(tx);
                 let target: Arc<dyn CancelTarget> = cancel.clone();
                 Ok(GenerateStream::new(*generation_id, Some(target), rx))
@@ -657,8 +657,7 @@ async fn stream_error_frame_shape() {
 async fn cancel_on_disconnect_cancels_worker_generation() {
     let golden = golden("chat_text_stream");
     let cancel = Arc::new(CancelRecorder::default());
-    let sender_slot: Arc<Mutex<Option<mpsc::UnboundedSender<WorkerEvent>>>> =
-        Arc::new(Mutex::new(None));
+    let sender_slot: Arc<Mutex<Option<mpsc::Sender<WorkerEvent>>>> = Arc::new(Mutex::new(None));
 
     let response = post_json(
         app(Script::Controlled {
@@ -682,16 +681,17 @@ async fn cancel_on_disconnect_cancels_worker_generation() {
     );
 
     // One content delta proves the generation is live in the server.
-    sender_slot
+    let tx = sender_slot
         .lock()
         .expect("sender slot")
-        .as_ref()
-        .expect("the server asked for a generation")
-        .send(WorkerEvent::Delta {
-            field: DeltaField::Content,
-            text: "Par".to_owned(),
-        })
-        .expect("send delta");
+        .clone()
+        .expect("the server asked for a generation");
+    tx.send(WorkerEvent::Delta {
+        field: DeltaField::Content,
+        text: "Par".to_owned(),
+    })
+    .await
+    .expect("send delta");
     let text = next_frame(&mut body).await;
     assert!(
         text.contains("\"content\":\"Par\""),

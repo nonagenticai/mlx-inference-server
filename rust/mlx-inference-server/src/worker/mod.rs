@@ -214,7 +214,7 @@ pub trait CancelTarget: Send + Sync {
 pub struct GenerateStream {
     id: u64,
     cancel_target: Option<Arc<dyn CancelTarget>>,
-    rx: mpsc::UnboundedReceiver<WorkerEvent>,
+    rx: mpsc::Receiver<WorkerEvent>,
     terminated: bool,
     cancelled: AtomicBool,
 }
@@ -223,7 +223,7 @@ impl GenerateStream {
     pub fn new(
         id: u64,
         cancel_target: Option<Arc<dyn CancelTarget>>,
-        rx: mpsc::UnboundedReceiver<WorkerEvent>,
+        rx: mpsc::Receiver<WorkerEvent>,
     ) -> Self {
         Self {
             id,
@@ -237,9 +237,12 @@ impl GenerateStream {
     /// Build a stream that yields `events` without an engine. Test and replay
     /// helper; `cancel` is a no-op on such a stream.
     pub fn from_events(events: impl IntoIterator<Item = WorkerEvent>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let events: Vec<WorkerEvent> = events.into_iter().collect();
+        // Sized so every scripted event fits without a consumer: the tests build
+        // the stream before anything polls it.
+        let (tx, rx) = mpsc::channel(events.len().max(1));
         for event in events {
-            let _ = tx.send(event);
+            let _ = tx.try_send(event);
         }
         drop(tx);
         Self::new(0, None, rx)

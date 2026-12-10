@@ -29,7 +29,7 @@ use mlx_inference_server::worker::{
 /// A worker whose generation never produces an event: the stream stays open so
 /// the response body lives until the test drops it.
 struct PendingWorker {
-    senders: Mutex<Vec<mpsc::UnboundedSender<WorkerEvent>>>,
+    senders: Mutex<Vec<mpsc::Sender<WorkerEvent>>>,
 }
 
 impl PendingWorker {
@@ -47,7 +47,7 @@ impl Worker for PendingWorker {
     }
 
     async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(8);
         self.senders.lock().expect("senders").push(tx);
         Ok(GenerateStream::new(0, None, rx))
     }

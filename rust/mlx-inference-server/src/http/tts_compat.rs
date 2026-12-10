@@ -38,8 +38,9 @@ use super::audio::{
     ENGINE_SAMPLE_RATE, Segmentation, SpeechAudio, build_wav, parse_wav, push_silence, synthesize,
 };
 
-/// Longest accepted `text`, matching the reference request model.
-pub const MAX_TEXT_CHARS: usize = 10_000;
+/// Longest accepted `text`, matching the reference request model. Shared with
+/// the OpenAI speech route so the two contracts cannot drift.
+pub const MAX_TEXT_CHARS: usize = super::audio::MAX_SPEECH_TOTAL_CHARS;
 /// The engine's accepted speed range.
 pub const SPEED_MIN: f64 = 0.5;
 pub const SPEED_MAX: f64 = 2.0;
