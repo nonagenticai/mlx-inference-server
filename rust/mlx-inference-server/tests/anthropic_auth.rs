@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use mlx_inference_server::config::Config;
-use mlx_inference_server::http::admission::Admission;
 use mlx_inference_server::http::{AppState, router};
 use mlx_inference_server::worker::{
     DeltaField, GenerateRequest, GenerateStream, ModelRecord, Worker, WorkerError, WorkerEvent,
@@ -272,13 +271,17 @@ async fn a_missing_anthropic_version_is_a_400_invalid_request_error() {
 
 #[tokio::test]
 async fn the_admission_slot_follows_the_sse_body_not_the_handler_future() {
-    let app = router(AppState::new(
+    let mut state = AppState::new(
         config(true, Some(API_KEY)),
         Arc::new(FakeWorker {
             models: Ok(vec![record()]),
             stream: true,
         }),
-    ));
+    );
+    // The app owns the gate; keep a handle so the test can read it after the
+    // router has taken the state.
+    let gate = Arc::clone(&state.admission);
+    let app = router(state);
     let body = json!({
         "model": MODEL_ID,
         "max_tokens": 16,
@@ -301,7 +304,7 @@ async fn the_admission_slot_follows_the_sse_body_not_the_handler_future() {
     // must still be held: it belongs to the response body, not the handler.
     // If the guard had been dropped with the handler, the slot would be free.
     assert_eq!(
-        Admission::global().available_permits(),
+        gate.available_permits(),
         0,
         "the slot was released when the handler returned instead of with the SSE body"
     );
@@ -318,11 +321,11 @@ async fn the_admission_slot_follows_the_sse_body_not_the_handler_future() {
     assert!(sse.contains("event: message_start"), "SSE: {sse}");
     assert!(sse.contains("event: message_stop"), "SSE: {sse}");
 
-    // The slot must come back. A concurrently running test in this binary may
-    // hold it for a moment, so poll briefly rather than sampling once.
+    // The slot must come back. No other test in this binary shares this gate,
+    // but poll briefly in case the body's last frame is still settling.
     let mut released = false;
     for _ in 0..50 {
-        if Admission::global().available_permits() == 1 {
+        if gate.available_permits() == 1 {
             released = true;
             break;
         }

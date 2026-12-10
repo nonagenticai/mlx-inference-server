@@ -86,7 +86,10 @@ impl AppState {
             worker,
             started_at: Instant::now(),
             masterer,
-            admission: Admission::global().clone(),
+            // One gate per app: the engine is one process with one slot, and the
+            // app is what talks to it. A process-global gate would leak between
+            // independent routers (tests, a future second engine).
+            admission: Arc::new(Admission::from_env()),
         }
     }
 
