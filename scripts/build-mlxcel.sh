@@ -39,13 +39,21 @@
 #                           git clone https://github.com/lablup/mlxcel ~/src/mlxcel
 #        MLXCEL_REV       override the pinned revision (must carry both fixes)
 #        MLXCEL_METALLIB  matching mlx.metallib
-#                         (default /opt/homebrew/Cellar/mlxcel/0.8.1/libexec/mlx.metallib)
+#                         (default: the Homebrew mlxcel release's libexec/mlx.metallib)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 SRC="${MLXCEL_SRC:-$HOME/src/mlxcel}"
-METALLIB="${MLXCEL_METALLIB:-/opt/homebrew/Cellar/mlxcel/0.8.1/libexec/mlx.metallib}"
+# The artifact must match the mlxcel release that is installed, so ask Homebrew
+# instead of naming a release: the old hard-coded 0.8.1 default outlived the
+# 0.8.1 cellar and failed the default invocation with the 0.9.0 artifact present.
+if [ -n "${MLXCEL_METALLIB:-}" ]; then
+  METALLIB="$MLXCEL_METALLIB"
+else
+  METALLIB_PREFIX="$(command -v brew >/dev/null 2>&1 && brew --prefix mlxcel 2>/dev/null || true)"
+  METALLIB="${METALLIB_PREFIX:-/opt/homebrew/opt/mlxcel}/libexec/mlx.metallib"
+fi
 DEST="${REPO_ROOT}/vendor/mlxcel"
 OVERLAY_PATCH="${REPO_ROOT}/patches/mlxcel-pinned-local-metallib-overlay.patch"
 
@@ -223,7 +231,8 @@ TARGET="$(cd "$SRC" && "$GUARD" --print-target)/release"
 # existing entry. Drop only the caches whose entry disagrees: the source default
 # then wins on the next configure while _deps and object files stay. Measured
 # 2026-12-10: the rewrite alone left an already-failed tree still failing on
-# 0.8.1. Case-insensitive because CMake rewrites macOS paths to on-disk casing.
+# 0.8.1. Matched case-insensitively defensively: CMake may canonicalise a
+# FILEPATH value when it stores it.
 if [ "$PREBUILT" = "1" ]; then
   for cache in "$TARGET"/build/mlxcel-core-*/out/build/CMakeCache.txt; do
     [ -f "$cache" ] || continue
