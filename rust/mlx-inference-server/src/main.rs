@@ -95,6 +95,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_graceful_shutdown(async move {
         let _ = stop_rx.await;
     });
+    // `with_graceful_shutdown` returns a type that is `IntoFuture`, not `Future`,
+    // so it is awaited inside a pinned async block a `select!` can poll.
+    let serve = async move { serve.await };
     tokio::pin!(serve);
     tokio::select! {
         result = &mut serve => result?,

@@ -97,6 +97,7 @@ async fn sigterm_drains_the_in_flight_stream_and_exits_zero() {
     env.insert("AUTH_ENABLED".to_owned(), "false".to_owned());
     env.insert("MLXCEL_SPAWN".to_owned(), "false".to_owned());
     env.insert("MLXCEL_PORT".to_owned(), engine_port.to_string());
+    env.insert("MODELS".to_owned(), "test-model".to_owned());
     env.insert("MLXCEL_MODEL".to_owned(), "test-model".to_owned());
     env.insert("MLXCEL_CAPABILITIES".to_owned(), "chat".to_owned());
     env.insert("MLXCEL_HEALTH_INTERVAL_SECS".to_owned(), "0".to_owned());
