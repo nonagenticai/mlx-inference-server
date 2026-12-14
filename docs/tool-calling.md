@@ -81,3 +81,20 @@ engine but is not exposed here — no consumer in this repo's estate asks for it
 `"none"` → no tool call, `finish_reason:"stop"`, empty content.
 `"required"` → a tool call, `finish_reason:"tool_calls"`.
 Both are forwarded verbatim; no client-side stripping is needed.
+
+## MiniCPM5 (observed 2026-12-14, `mlxcel` MiniCPM5 MoE port)
+
+`openbmb/MiniCPM5-15B-A2.5B-MLX` teaches bare XML calls in its `chat_template.jinja`:
+
+```
+<function name="get_weather"><param name="city">Paris</param></function>
+```
+
+Parameter values containing `<`, `&` or a newline are wrapped in `<![CDATA[...]]>`.
+The engine parses this dialect natively (`ToolCallFormat::MiniCPM5`) and emits the
+same OpenAI tool-call shape as above: a non-streaming request with one
+`get_weather` tool returned `finish_reason: tool_calls` and
+`function.arguments: "{\"city\":\"Paris\"}"`; a streaming request returned the
+matching `tool_calls` deltas and `finish_reason: tool_calls`. The server forwards
+the template knob `chat_template_kwargs: {"enable_thinking": false|true}` the same
+way it does for the other chat-template families.
