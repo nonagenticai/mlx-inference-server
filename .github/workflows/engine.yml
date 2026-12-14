@@ -19,6 +19,14 @@ on:
         description: mlxcel commit to build (default the pin in scripts/build-mlxcel.sh)
         required: false
         default: ""
+      lto:
+        description: "Release LTO (true|off|thin|fat); off + codegen_units=16 for an emergency fast build"
+        required: false
+        default: "true"
+      codegen_units:
+        description: Release codegen units
+        required: false
+        default: "1"
   push:
     tags: ["engine-*"]
     branches: ["lane/engine-minicpm5"]
@@ -105,6 +113,8 @@ jobs:
           CARGO_GUARD: ${{ runner.temp }}/bin/cargo-guard
           MLXCEL_REV: ${{ inputs.mlxcel_rev }}
           MLXCEL_SRC: ${{ github.workspace }}/mlxcel-src
+          CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto || 'true' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.codegen_units || '1' }}
         run: |
           set -euo pipefail
           ./scripts/build-mlxcel.sh
