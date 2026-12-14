@@ -839,6 +839,29 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_model_ids_are_plain_configuration() {
+        // Model swapping is config-only: the server carries no per-model
+        // branches, so an openbmb MiniCPM5 id flows through MODELS,
+        // DEFAULT_MODEL and MLXCEL_MODEL like any other checkpoint.
+        let cfg = Config::from_env(&env(&[
+            ("MODELS", r#"["openbmb/MiniCPM5-15B-A2.5B-MLX"]"#),
+            ("DEFAULT_MODEL", "openbmb/MiniCPM5-15B-A2.5B-MLX"),
+            ("MLXCEL_MODEL", "/models/minicpm5-15b-a2.5b-mlx"),
+        ]))
+        .expect("config parses");
+        assert_eq!(cfg.models, vec!["openbmb/MiniCPM5-15B-A2.5B-MLX"]);
+        assert_eq!(
+            cfg.default_model.as_deref(),
+            Some("openbmb/MiniCPM5-15B-A2.5B-MLX")
+        );
+        assert_eq!(
+            cfg.mlxcel_model.as_deref(),
+            Some("/models/minicpm5-15b-a2.5b-mlx")
+        );
+        assert_eq!(cfg.mlxcel_capabilities, vec![Capability::Chat]);
+    }
+
+    #[test]
     fn unknown_capabilities_are_rejected_and_audio_is_opt_in() {
         let err =
             Config::from_env(&env(&[("MLXCEL_CAPABILITIES", "vision")])).expect_err("rejected");

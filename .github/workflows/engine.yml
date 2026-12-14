@@ -10,8 +10,18 @@ name: Engine (Metal-compiled)
 # toolchain stays off the host.
 on:
   workflow_dispatch:
+    inputs:
+      mlxcel_repo:
+        description: mlxcel clone URL (default upstream)
+        required: false
+        default: https://github.com/lablup/mlxcel
+      mlxcel_rev:
+        description: mlxcel commit to build (default the pin in scripts/build-mlxcel.sh)
+        required: false
+        default: ""
   push:
     tags: ["engine-*"]
+    branches: ["lane/engine-minicpm5"]
 
 permissions:
   contents: read
@@ -83,12 +93,13 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Clone the pinned engine source
-        run: git clone --quiet https://github.com/lablup/mlxcel "$HOME/src/mlxcel"
+        run: git clone --quiet "${{ inputs.mlxcel_repo || 'https://github.com/lablup/mlxcel' }}" "$HOME/src/mlxcel"
 
       - name: Build the engine with MLX's own kernels
         env:
           MLXCEL_PREBUILT_METALLIB: "0"
           CARGO_GUARD: ${{ runner.temp }}/bin/cargo-guard
+          MLXCEL_REV: ${{ inputs.mlxcel_rev }}
         run: |
           set -euo pipefail
           ./scripts/build-mlxcel.sh

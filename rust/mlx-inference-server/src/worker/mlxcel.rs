@@ -1681,6 +1681,25 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_request_forwards_enable_thinking_without_harmony_knobs() {
+        // MiniCPM5's template reads `enable_thinking` (boolean), like the
+        // Qwen dialect: the server forwards it as a chat_template_kwarg and
+        // adds nothing gpt-oss/Harmony-specific of its own.
+        let body = chat_body(
+            &request(GenerateParams {
+                enable_thinking: Some(false),
+                ..GenerateParams::default()
+            }),
+            "openbmb/MiniCPM5-15B-A2.5B-MLX",
+        );
+        assert_eq!(body["model"], json!("openbmb/MiniCPM5-15B-A2.5B-MLX"));
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+    }
+
+    #[test]
     fn chat_body_omits_unset_knobs() {
         let body = chat_body(&request(GenerateParams::default()), "m");
         assert!(body.get("chat_template_kwargs").is_none());

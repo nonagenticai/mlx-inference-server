@@ -59,7 +59,11 @@ OVERLAY_PATCH="${REPO_ROOT}/patches/mlxcel-pinned-local-metallib-overlay.patch"
 
 # Pinned upstream revision. Changing it is a reviewed decision, not an
 # incidental side effect of what is checked out locally.
-MLXCEL_REV="${MLXCEL_REV:-45ee31712e0a4065e322674a65b5ad16af192ae0}"
+# The MiniCPM5 MoE port is not merged upstream yet; the pinned commit lives on
+# the public fork and the build falls back to it when upstream does not carry
+# the commit. Switch both back to upstream once the port PR merges.
+MLXCEL_REV="${MLXCEL_REV:-99d9af38dd4099d6a58745c58226677b5a87ad06}"
+MLXCEL_FALLBACK_REMOTE="${MLXCEL_FALLBACK_REMOTE:-https://github.com/georgiedekker/mlxcel.git}"
 
 [ -d "$SRC/.git" ] || {
   echo "mlxcel source clone not found at $SRC" >&2
@@ -86,7 +90,12 @@ fi
 
 if [ "$(git -C "$SRC" rev-parse HEAD)" != "$MLXCEL_REV" ]; then
   echo "checking out $MLXCEL_REV in $SRC ..." >&2
-  git -C "$SRC" fetch --quiet origin "$MLXCEL_REV"
+  if ! git -C "$SRC" fetch --quiet origin "$MLXCEL_REV"; then
+    git -C "$SRC" fetch --quiet "$MLXCEL_FALLBACK_REMOTE" "$MLXCEL_REV" || {
+      echo "could not fetch $MLXCEL_REV from origin or $MLXCEL_FALLBACK_REMOTE" >&2
+      exit 1
+    }
+  fi
   git -C "$SRC" -c advice.detachedHead=false checkout --quiet --detach "$MLXCEL_REV"
 fi
 BUILT_REV="$(git -C "$SRC" rev-parse HEAD)"
@@ -104,6 +113,14 @@ grep -rqF "$KOKORO_MARKER" "$SRC/src/loading/mod.rs" || {
   echo "$BUILT_REV does not carry the Kokoro TTS start-up fix:" >&2
   echo "  expected \"$KOKORO_MARKER\" in src/loading/mod.rs" >&2
   echo "  (upstream 5e3000e1f6; without it a Kokoro checkpoint cannot start)" >&2
+  exit 1
+}
+# The MiniCPM5 MoE family (openbmb/MiniCPM5-15B-A2.5B-MLX) must be present in
+# the engine that this service ships; a rollback pin fails here, loudly.
+MINICPM5_MARKER="minicpm5_moe"
+grep -rqF "$MINICPM5_MARKER" "$SRC/src/models/detection.rs" || {
+  echo "$BUILT_REV does not carry the MiniCPM5 MoE port:" >&2
+  echo "  expected \"$MINICPM5_MARKER\" in src/models/detection.rs" >&2
   exit 1
 }
 METAL_MARKER="MLXCEL_METAL_ATTENTION_CHUNK"
