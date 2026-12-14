@@ -34,8 +34,8 @@ jobs:
     runs-on: macos-latest
     # The first attempt hit a 90-minute cap MID-BUILD: MLX compiles its whole
     # Metal kernel set from source here (that is the point). GitHub's hard cap is
-    # 6 h; 300 min leaves room for a cold, uncached build.
-    timeout-minutes: 300
+    # 6 h; 360 min is the maximum and covers a cold, uncached build.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7.0.1
 
