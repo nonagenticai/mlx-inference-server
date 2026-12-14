@@ -22,6 +22,9 @@ on:
   push:
     tags: ["engine-*"]
     branches: ["lane/engine-minicpm5"]
+    # A push to the lane only rebuilds when the pin/build script changes, not
+    # for the server-side commits that share the branch.
+    paths: ["scripts/build-mlxcel.sh"]
 
 permissions:
   contents: read

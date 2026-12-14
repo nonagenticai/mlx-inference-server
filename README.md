@@ -7,7 +7,10 @@
 
 OpenAI- and Anthropic-compatible inference server for Apple Silicon, with a browser console.
 Serves `mlx-community/AREX-2-6bit` by default; any checkpoint the engine supports can be loaded
-instead.
+instead. Model switching is configuration only — the launcher selects the checkpoint with
+`MODEL`/`MODELS`/`DEFAULT_MODEL`/`MLXCEL_MODEL` and the engine owns model-family behaviour. See
+[docs/model-matrix.md](docs/model-matrix.md) for the checkpoints exercised with this server and
+their launcher knobs.
 
 | | |
 |---|---|
