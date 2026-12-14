@@ -21,8 +21,8 @@ clap = { version = "=4.6.10", features = ["derive"] }
 ipnet = "=2.12.3"
 jsonwebtoken = { version = "=12.0.0", features = ["aws_lc_rs"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 subtle = "=2.6.1"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["full"] }
@@ -38,5 +38,5 @@ libc = "=0.2.191"
 
 [dev-dependencies]
 http-body-util = "=0.1.5"
-rand = "=0.10.4"
+rand = "=0.10.5"
 rsa = "=0.10.0"
