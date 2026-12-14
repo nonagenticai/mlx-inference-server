@@ -73,13 +73,6 @@ jobs:
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # Resume an interrupted attempt instead of recompiling MLX's C++ and its
-      # kernel set from zero (the 2026-11-24 run was cancelled at the cap).
-      - name: Cache the cargo/MLX build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "$HOME/src/mlxcel -> target"
-
       # build-mlxcel.sh expects cargo-guard (the fleet's shared-target wrapper).
       # On an ephemeral runner there is nothing to protect, so this shim keeps the
       # script unchanged and points it at the ordinary cargo target directory.
@@ -96,13 +89,22 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Clone the pinned engine source
-        run: git clone --quiet "${{ inputs.mlxcel_repo || 'https://github.com/lablup/mlxcel' }}" "$HOME/src/mlxcel"
+        run: git clone --quiet "${{ inputs.mlxcel_repo || 'https://github.com/lablup/mlxcel' }}" "$GITHUB_WORKSPACE/mlxcel-src"
+
+      # Resume an interrupted attempt instead of recompiling MLX's C++ and its
+      # kernel set from zero. This must run AFTER the clone: the workspace path
+      # must exist, and Swatinem/rust-cache does not expand `$HOME`.
+      - name: Cache the cargo/MLX build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "mlxcel-src -> target"
 
       - name: Build the engine with MLX's own kernels
         env:
           MLXCEL_PREBUILT_METALLIB: "0"
           CARGO_GUARD: ${{ runner.temp }}/bin/cargo-guard
           MLXCEL_REV: ${{ inputs.mlxcel_rev }}
+          MLXCEL_SRC: ${{ github.workspace }}/mlxcel-src
         run: |
           set -euo pipefail
           ./scripts/build-mlxcel.sh
