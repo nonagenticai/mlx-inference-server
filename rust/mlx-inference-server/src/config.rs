@@ -70,6 +70,21 @@ pub const DEFAULT_MLXCEL_GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MLXCEL_TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time a wedged engine gets to exit after the watchdog's SIGTERM before SIGKILL.
 pub const DEFAULT_MLXCEL_WATCHDOG_KILL: Duration = Duration::from_secs(10);
+/// Per-request budget for a forwarded speech synthesis call.
+///
+/// Matches [`crate::worker::mlxcel::FORWARD_TIMEOUT`]: Kokoro answers in seconds.
+/// An autoregressive engine (Qwen3-TTS) is slower, so a host sets its own
+/// budget with `MLXCEL_SPEECH_TIMEOUT_SECS`.
+pub const DEFAULT_MLXCEL_SPEECH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The provider name the speech routes report and validate by default.
+pub const DEFAULT_TTS_PROVIDER: &str = "kokoro";
+/// The default voice when a caller names none (`af_heart` for Kokoro).
+pub const DEFAULT_TTS_DEFAULT_VOICE: &str = "af_heart";
+/// Per-request character ceiling the speech engine accepts (Kokoro's limit).
+pub const DEFAULT_TTS_ENGINE_MAX_CHARS: usize = 4096;
+/// The most `TTS_ENGINE_MAX_CHARS` may be configured to: the same character cap
+/// the legacy narration contract enforces on one request.
+pub const TTS_ENGINE_MAX_CHARS_CEILING: usize = 10_000;
 
 /// Only RS256 is supported, matching `config.Settings.JWT_ALGORITHM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +187,21 @@ pub struct Config {
     pub pdftoppm_timeout: Duration,
     /// `OCR_PAGE_TIMEOUT_SECS`: time one page's generation gets.
     pub ocr_page_timeout: Duration,
+    /// `TTS_PROVIDER`: the speech provider name this host serves, echoed in
+    /// the narration envelope and `X-TTS-Provider` header.
+    pub tts_provider: String,
+    /// `TTS_DEFAULT_VOICE`: the voice a speech request gets when it names none.
+    pub tts_default_voice: String,
+    /// `TTS_ACCEPTED_PROVIDERS`: provider names callers may send on
+    /// `/api/tts/synthesize`. The served provider is always accepted; the list
+    /// adds legacy aliases (e.g. `kokoro` while the host serves `qwen3-tts`).
+    pub tts_accepted_providers: Vec<String>,
+    /// `TTS_ENGINE_MAX_CHARS`: characters the speech engine accepts in one
+    /// synthesis call; longer requests are chunked below it.
+    pub tts_engine_max_chars: usize,
+    /// `MLXCEL_SPEECH_TIMEOUT_SECS`: per-request budget for one forwarded
+    /// speech synthesis call.
+    pub mlxcel_speech_timeout: Duration,
 }
 
 impl Config {
@@ -307,6 +337,52 @@ impl Config {
             parse_seconds(env, "PDFTOPPM_TIMEOUT_SECS", DEFAULT_PDFTOPPM_TIMEOUT)?;
         let ocr_page_timeout =
             parse_seconds(env, "OCR_PAGE_TIMEOUT_SECS", DEFAULT_OCR_PAGE_TIMEOUT)?;
+        let mlxcel_speech_timeout = {
+            let timeout = parse_seconds(
+                env,
+                "MLXCEL_SPEECH_TIMEOUT_SECS",
+                DEFAULT_MLXCEL_SPEECH_TIMEOUT,
+            )?;
+            if timeout.is_zero() {
+                return Err(ConfigError::InvalidSeconds {
+                    key: "MLXCEL_SPEECH_TIMEOUT_SECS",
+                    value: "0".to_owned(),
+                });
+            }
+            timeout
+        };
+        let tts_provider = raw_non_empty(env, "TTS_PROVIDER")
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_else(|| DEFAULT_TTS_PROVIDER.to_owned());
+        let tts_default_voice = raw_non_empty(env, "TTS_DEFAULT_VOICE")
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_else(|| DEFAULT_TTS_DEFAULT_VOICE.to_owned());
+        let mut tts_accepted_providers = vec![tts_provider.clone()];
+        if let Some(raw) = raw_non_empty(env, "TTS_ACCEPTED_PROVIDERS") {
+            for alias in split_list(raw) {
+                if !tts_accepted_providers.contains(&alias) {
+                    tts_accepted_providers.push(alias);
+                }
+            }
+        }
+        let tts_engine_max_chars = match raw_non_empty(env, "TTS_ENGINE_MAX_CHARS") {
+            Some(raw) => {
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| ConfigError::InvalidSeconds {
+                        key: "TTS_ENGINE_MAX_CHARS",
+                        value: raw.to_owned(),
+                    })?;
+                if parsed == 0 || parsed > TTS_ENGINE_MAX_CHARS_CEILING {
+                    return Err(ConfigError::InvalidSeconds {
+                        key: "TTS_ENGINE_MAX_CHARS",
+                        value: raw.to_owned(),
+                    });
+                }
+                parsed
+            }
+            None => DEFAULT_TTS_ENGINE_MAX_CHARS,
+        };
         let ocr_max_pages = match raw_non_empty(env, "OCR_MAX_PAGES") {
             Some(raw) => {
                 let pages = raw
@@ -369,6 +445,11 @@ impl Config {
             ocr_max_pages,
             pdftoppm_timeout,
             ocr_page_timeout,
+            tts_provider,
+            tts_default_voice,
+            tts_accepted_providers,
+            tts_engine_max_chars,
+            mlxcel_speech_timeout,
         })
     }
 
@@ -674,6 +755,54 @@ mod tests {
         // A page ceiling of zero would make the route useless, and a non-number
         // must fail at startup rather than silently fall back to the default.
         for (key, value) in [("OCR_MAX_PAGES", "0"), ("OCR_PAGE_TIMEOUT_SECS", "soon")] {
+            assert_eq!(
+                Config::from_env(&env(&[(key, value)])).unwrap_err(),
+                ConfigError::InvalidSeconds {
+                    key,
+                    value: value.to_owned()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn tts_settings_default_and_validate() {
+        let cfg = Config::from_env(&env(&[])).expect("config parses");
+        assert_eq!(cfg.tts_provider, DEFAULT_TTS_PROVIDER);
+        assert_eq!(cfg.tts_default_voice, DEFAULT_TTS_DEFAULT_VOICE);
+        assert_eq!(cfg.tts_accepted_providers, vec!["kokoro"]);
+        assert_eq!(cfg.tts_engine_max_chars, DEFAULT_TTS_ENGINE_MAX_CHARS);
+        assert_eq!(cfg.mlxcel_speech_timeout, DEFAULT_MLXCEL_SPEECH_TIMEOUT);
+
+        let cfg = Config::from_env(&env(&[
+            ("TTS_PROVIDER", "qwen3-tts"),
+            ("TTS_DEFAULT_VOICE", "aiden"),
+            ("TTS_ACCEPTED_PROVIDERS", "kokoro, qwen3-tts"),
+            ("TTS_ENGINE_MAX_CHARS", "1200"),
+            ("MLXCEL_SPEECH_TIMEOUT_SECS", "600"),
+        ]))
+        .expect("config parses");
+        assert_eq!(cfg.tts_provider, "qwen3-tts");
+        assert_eq!(cfg.tts_default_voice, "aiden");
+        // The served provider is always accepted, listed or not.
+        assert_eq!(cfg.tts_accepted_providers, vec!["qwen3-tts", "kokoro"]);
+        assert_eq!(cfg.tts_engine_max_chars, 1200);
+        assert_eq!(cfg.mlxcel_speech_timeout, Duration::from_secs(600));
+
+        let cfg = Config::from_env(&env(&[
+            ("TTS_PROVIDER", "qwen3-tts"),
+            ("TTS_ACCEPTED_PROVIDERS", "kokoro"),
+        ]))
+        .expect("config parses");
+        assert_eq!(cfg.tts_accepted_providers, vec!["qwen3-tts", "kokoro"]);
+
+        for (key, value) in [
+            ("TTS_ENGINE_MAX_CHARS", "0"),
+            ("TTS_ENGINE_MAX_CHARS", "many"),
+            ("TTS_ENGINE_MAX_CHARS", "10001"),
+            ("MLXCEL_SPEECH_TIMEOUT_SECS", "0"),
+            ("MLXCEL_SPEECH_TIMEOUT_SECS", "soon"),
+        ] {
             assert_eq!(
                 Config::from_env(&env(&[(key, value)])).unwrap_err(),
                 ConfigError::InvalidSeconds {

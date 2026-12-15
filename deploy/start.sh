@@ -32,8 +32,15 @@ if [ ! -x "$BIN" ]; then
   echo "server binary not found or not executable: $BIN" >&2
   exit 1
 fi
+# An externally managed engine (MLXCEL_SPAWN=false) is already listening on
+# MLXCEL_PORT: there is no child binary to launch and that port belongs to the
+# sidecar unit, so neither the binary check nor the port-ownership check applies.
+external_engine=false
+case "$(printf '%s' "${MLXCEL_SPAWN:-true}" | tr '[:upper:]' '[:lower:]')" in
+  false|0|no|off) external_engine=true ;;
+esac
 export MLXCEL_BIN="${MLXCEL_BIN:-$APP_DIR/vendor/mlxcel/mlxcel-server}"
-if [ ! -x "$MLXCEL_BIN" ]; then
+if [ "$external_engine" = false ] && [ ! -x "$MLXCEL_BIN" ]; then
   echo "engine binary not found or not executable: $MLXCEL_BIN" >&2
   exit 1
 fi
@@ -41,7 +48,13 @@ export STATIC_DIR="${STATIC_DIR:-$APP_DIR/static}"
 
 # One owner per port, always. A stale listener means the previous instance is
 # still shutting down; failing loudly beats a bind error inside the engine.
-for port in "${PORT:?PORT must be set in $ENV_FILE}" "${MLXCEL_PORT:?MLXCEL_PORT must be set in $ENV_FILE}"; do
+# PORT is always ours; MLXCEL_PORT is ours only when this unit spawns the
+# engine — an external engine legitimately holds that port.
+ports=("${PORT:?PORT must be set in $ENV_FILE}")
+if [ "$external_engine" = false ]; then
+  ports+=("${MLXCEL_PORT:?MLXCEL_PORT must be set in $ENV_FILE}")
+fi
+for port in "${ports[@]}"; do
   if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "port $port is already in use by:" >&2
     lsof -nP -iTCP:"$port" -sTCP:LISTEN >&2
