@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- TTS engine/model switching is configuration: `TTS_PROVIDER`, `TTS_DEFAULT_VOICE`,
+  `TTS_ACCEPTED_PROVIDERS`, `TTS_ENGINE_MAX_CHARS` and `MLXCEL_SPEECH_TIMEOUT_SECS`
+  (defaults unchanged: provider `kokoro`, voice `af_heart`, 4096 chars, 120 s). The legacy
+  `/api/tts/synthesize` request now forwards `instruct` (else conveyor's `voice_acting`) and
+  `lang_code` to the engine, so a Qwen3-TTS sidecar can be served without code changes.
+  `docs/model-matrix.md` documents the Qwen3-TTS checkpoints and the swap recipe.
+
 - `Capability::Image` and `POST /v1/images/generations`, forwarded unchanged to the engine. An
   image-only host passes `--image-model` and **no** `-m` (the engine's image-only mode), and its
   forward budget is `MLXCEL_IMAGE_TIMEOUT_SECS` (600 s default) instead of the 120 s the other
@@ -54,6 +61,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `deploy/start.sh` supports an externally managed speech engine (`MLXCEL_SPAWN=false`): it no
+  longer requires the `mlxcel-server` binary or refuses to start when the external engine already
+  holds `MLXCEL_PORT` (the TTS sidecar does by design). `PORT` is still checked.
 - Engine SSE is decoded as bytes and only **complete** events as UTF-8. A multibyte character
   split across two network chunks was previously replaced with U+FFFD by a per-chunk
   `String::from_utf8_lossy`, corrupting streamed text.

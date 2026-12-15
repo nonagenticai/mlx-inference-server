@@ -36,8 +36,11 @@ use crate::worker::{EngineRequest, EngineResponse};
 
 use super::AppState;
 
-/// Characters the engine accepts in one synthesis request.
-pub const MAX_SPEECH_INPUT_CHARS: usize = 4096;
+/// Default characters the engine accepts in one synthesis request.
+///
+/// `TTS_ENGINE_MAX_CHARS` overrides it per host (`config.tts_engine_max_chars`);
+/// Kokoro's cap is this default, an engine with a tighter budget sets its own.
+pub const MAX_SPEECH_INPUT_CHARS: usize = crate::config::DEFAULT_TTS_ENGINE_MAX_CHARS;
 
 /// Total characters `/v1/audio/speech` accepts in one request.
 ///
@@ -98,7 +101,7 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
     let voice = request
         .get("voice")
         .and_then(Value::as_str)
-        .unwrap_or("af_heart")
+        .unwrap_or(app.config.tts_default_voice.as_str())
         .to_owned();
     let input = request
         .get("input")
@@ -155,6 +158,32 @@ pub async fn transcriptions(
     }
 }
 
+/// Cut `input` into the engine calls one request becomes.
+///
+/// `engine_cap` is the per-call character ceiling the configured engine accepts
+/// (`TTS_ENGINE_MAX_CHARS`, [`MAX_SPEECH_INPUT_CHARS`] by default). A chunk
+/// target never exceeds it, and a sentence the `Pieces` splitter left longer
+/// than the cap is cut again — a host with a tighter engine cap cannot be
+/// handed a piece the engine refuses.
+fn plan_pieces(input: &str, segmentation: Segmentation, engine_cap: usize) -> Vec<String> {
+    let cap = engine_cap.max(1);
+    let target = CHUNK_TARGET_CHARS.min(cap);
+    match segmentation {
+        Segmentation::EngineCap if input.chars().count() <= cap => vec![input.to_owned()],
+        Segmentation::EngineCap => chunk_text(input, target),
+        Segmentation::Pieces => sentence_pieces(input)
+            .into_iter()
+            .flat_map(|piece| {
+                if piece.chars().count() > cap {
+                    chunk_text(&piece, target)
+                } else {
+                    vec![piece]
+                }
+            })
+            .collect(),
+    }
+}
+
 /// Synthesize `input`, using `base` as the engine request template.
 ///
 /// `base` carries every field the caller set (voice, speed, model, and anything
@@ -170,13 +199,7 @@ pub async fn synthesize(
     input: &str,
     segmentation: Segmentation,
 ) -> Result<SpeechAudio, Response> {
-    let pieces: Vec<String> = match segmentation {
-        Segmentation::EngineCap if input.chars().count() <= MAX_SPEECH_INPUT_CHARS => {
-            vec![input.to_owned()]
-        }
-        Segmentation::EngineCap => chunk_text(input, CHUNK_TARGET_CHARS),
-        Segmentation::Pieces => sentence_pieces(input),
-    };
+    let pieces = plan_pieces(input, segmentation, app.config.tts_engine_max_chars);
     if pieces.is_empty() {
         return Err(ApiError::invalid_request("input produced no audio").into_response());
     }
@@ -615,6 +638,29 @@ mod tests {
     fn short_text_is_one_chunk() {
         let chunks = chunk_text("Hello there.", 360);
         assert_eq!(chunks, vec!["Hello there."]);
+    }
+
+    #[test]
+    fn a_lowered_engine_cap_chunks_every_route() {
+        // Default cap: a 500-char input goes whole on the OpenAI route.
+        let text = "word ".repeat(100);
+        let default = plan_pieces(text.trim(), Segmentation::EngineCap, MAX_SPEECH_INPUT_CHARS);
+        assert_eq!(default.len(), 1);
+
+        // A host whose engine refuses more than 120 chars gets smaller chunks.
+        let capped = plan_pieces(text.trim(), Segmentation::EngineCap, 120);
+        assert!(capped.len() > 1);
+        assert!(capped.iter().all(|piece| piece.chars().count() <= 120));
+
+        // The sentence route re-cuts a long sentence longer than the cap.
+        let sentence = format!("{} trailing.", "word ".repeat(80));
+        let pieces = plan_pieces(sentence.trim(), Segmentation::Pieces, 120);
+        assert!(pieces.len() > 1);
+        assert!(pieces.iter().all(|piece| piece.chars().count() <= 120));
+
+        // Default cap leaves sentence splitting untouched.
+        let pieces = plan_pieces("First one. Second one!", Segmentation::Pieces, 4096);
+        assert_eq!(pieces, vec!["First one.", "Second one!"]);
     }
 
     #[test]

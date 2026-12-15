@@ -95,9 +95,16 @@ capability the host does not name is a 404, not a route that fails later.
 |--------|------|-------------|
 | POST | `/v1/embeddings` | OpenAI-compatible embeddings, forwarded to the engine's own `--embedding-model` |
 | POST | `/v1/rerank` | Rerank, forwarded to `--reranker-model`. `relevance_score` is a **probability in `[0, 1]`**, the same contract `mlx_api` had — verified on the engine itself (relevant `0.9998`, partial `0.1948`, unrelated `0.000016`), so this server forwards it untouched |
-| POST | `/v1/audio/speech` | Kokoro TTS, 24 kHz mono WAV; `voice` selects one of the checkpoint's 54 packs |
-| POST | `/api/tts/synthesize` | The legacy narration contract `tts_backend` served: SSML-free text in, WAV or base64 JSON out, with the loudness premaster and its headers |
+| POST | `/v1/audio/speech` | Speech synthesis, 24 kHz mono WAV; `voice` selects a voice of the served engine (Kokoro's 54 packs or Qwen3-TTS's preset speakers); `instruct`/`lang_code` pass through to engines that take them |
+| POST | `/api/tts/synthesize` | The legacy narration contract `tts_backend` served: SSML-free text in, WAV or base64 JSON out, with the loudness premaster and its headers; `voice_acting` is forwarded as the engine's `instruct` |
 | POST | `/v1/audio/transcriptions` | OpenAI-compatible transcription. Whisper support is fp16/f32 only, WAV only, greedy, and returns no timestamps — a quantized checkpoint will not load |
+
+The TTS engine is configuration, not code: `TTS_PROVIDER` names what the speech routes report
+and validate by, `TTS_DEFAULT_VOICE` is used when a caller names none, `TTS_ACCEPTED_PROVIDERS`
+lists legacy provider aliases callers may still send, `TTS_ENGINE_MAX_CHARS` sets the per-call
+character ceiling the engine accepts, and `MLXCEL_SPAWN=false` + `MLXCEL_PORT` point the server
+at an externally managed engine (e.g. the mlx-audio Qwen3-TTS sidecar on mini1). Checkpoint
+sizes and the swap recipe live in [`docs/model-matrix.md`](docs/model-matrix.md).
 
 `/v1/*` and `/metrics` require authentication unless `AUTH_ENABLED=false`.
 
@@ -149,6 +156,7 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_IMAGE_MODEL` | — | Image checkpoint; required when `image` is named |
 | `MLXCEL_CAPABILITIES` | chat + every configured side checkpoint | Which routes exist, e.g. `chat,embedding,rerank` |
 | `MLXCEL_IMAGE_TIMEOUT_SECS` | `600` | Per-request budget for a forwarded image generation |
+| `MLXCEL_SPEECH_TIMEOUT_SECS` | `120` | Per-request budget for a forwarded speech synthesis call |
 | `MLXCEL_PORT` | `8996` | Engine loopback port |
 | `MLXCEL_API_KEY` | `mlx-inference-local` | Bearer the engine requires on loopback |
 | `MLXCEL_READY_TIMEOUT_SECS` | `300` | Bound on a cold model load |
@@ -162,6 +170,10 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
+| `TTS_PROVIDER` | `kokoro` | Speech provider name reported by `/api/tts/synthesize` and matched against `provider` |
+| `TTS_DEFAULT_VOICE` | `af_heart` | Voice used by `/api/tts/synthesize` and `/v1/audio/speech` when the request omits one |
+| `TTS_ACCEPTED_PROVIDERS` | served provider only | Extra provider names callers may send, e.g. `kokoro` while serving `qwen3-tts` |
+| `TTS_ENGINE_MAX_CHARS` | `4096` | Per-call character ceiling the speech engine accepts; longer requests are chunked |
 | `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
 | `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |

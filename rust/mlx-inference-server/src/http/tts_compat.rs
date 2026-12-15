@@ -44,11 +44,6 @@ pub const MAX_TEXT_CHARS: usize = super::audio::MAX_SPEECH_TOTAL_CHARS;
 /// The engine's accepted speed range.
 pub const SPEED_MIN: f64 = 0.5;
 pub const SPEED_MAX: f64 = 2.0;
-/// The provider name the engine actually serves.
-pub const PROVIDER: &str = "kokoro";
-/// The engine's default voice.
-pub const DEFAULT_VOICE: &str = "af_heart";
-
 /// The legacy request body.
 #[derive(Debug, Deserialize)]
 struct SynthesizeRequest {
@@ -60,6 +55,14 @@ struct SynthesizeRequest {
     output_format: Option<String>,
     ssml: Option<bool>,
     master_lufs: Option<f64>,
+    /// Emotion/style instruction for engines that take one (Qwen3-TTS
+    /// CustomVoice/VoiceDesign). Forwarded as `instruct`.
+    instruct: Option<String>,
+    /// The narration direction conveyor sends (`audiobook.direction`); used as
+    /// the engine instruction when `instruct` is absent.
+    voice_acting: Option<String>,
+    /// Language name the engine should speak (`english`, `chinese`, …).
+    lang_code: Option<String>,
 }
 
 /// The JSON variant's body. `word_timings` is deliberately not a field: it is
@@ -102,7 +105,7 @@ pub async fn synthesize_compat(
             return ApiError::invalid_request(format!("invalid JSON body: {err}")).into_response();
         }
     };
-    let validated = match validate(&request) {
+    let validated = match validate(&request, &app.config) {
         Ok(validated) => validated,
         Err(message) => return ApiError::invalid_request(message).into_response(),
     };
@@ -112,13 +115,7 @@ pub async fn synthesize_compat(
         Err(message) => return ApiError::invalid_request(message).into_response(),
     };
 
-    let mut base = serde_json::json!({
-        "voice": validated.voice.clone(),
-        "speed": validated.speed,
-    });
-    if let Some(model) = super::audio::served_model(&app) {
-        base["model"] = serde_json::Value::String(model);
-    }
+    let base = engine_base(&validated, super::audio::served_model(&app).as_deref());
 
     // The reference decides each pause from the PREVIOUS piece's trailing
     // punctuation, and inserts none across a boundary that is mid-sentence
@@ -217,7 +214,7 @@ pub async fn synthesize_compat(
             audio_base64: base64::engine::general_purpose::STANDARD.encode(&mastered.wav),
             sample_rate,
             duration_sec,
-            provider: PROVIDER.to_owned(),
+            provider: app.config.tts_provider.clone(),
             voice: validated.voice.clone(),
             format: "wav".to_owned(),
             speech_seconds,
@@ -240,7 +237,7 @@ pub async fn synthesize_compat(
         let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "audio/wav")
-            .header("X-TTS-Provider", PROVIDER)
+            .header("X-TTS-Provider", app.config.tts_provider.as_str())
             .header("X-TTS-Voice", validated.voice.as_str())
             .header("X-TTS-Sample-Rate", sample_rate.to_string())
             .header("X-TTS-Duration-Sec", format!("{duration_sec:.3}"))
@@ -259,9 +256,37 @@ struct Validated {
     voice: String,
     speed: f64,
     master_lufs: f64,
+    /// Emotion/style instruction (`instruct`, else `voice_acting`).
+    instruct: Option<String>,
+    /// Language name for engines that take one.
+    lang_code: Option<String>,
 }
 
-fn validate(request: &SynthesizeRequest) -> Result<Validated, String> {
+/// The engine request template shared by every unit of one narration.
+///
+/// `model` is the id the serving host names itself with; the engine ignores it
+/// (or pins its own), but the OpenAI speech route carries the same field.
+fn engine_base(validated: &Validated, model: Option<&str>) -> serde_json::Value {
+    let mut base = serde_json::json!({
+        "voice": validated.voice.clone(),
+        "speed": validated.speed,
+    });
+    if let Some(model) = model {
+        base["model"] = serde_json::Value::String(model.to_owned());
+    }
+    if let Some(instruct) = &validated.instruct {
+        base["instruct"] = serde_json::Value::String(instruct.clone());
+    }
+    if let Some(lang_code) = &validated.lang_code {
+        base["lang_code"] = serde_json::Value::String(lang_code.clone());
+    }
+    base
+}
+
+fn validate(
+    request: &SynthesizeRequest,
+    config: &crate::config::Config,
+) -> Result<Validated, String> {
     let chars = request.text.chars().count();
     if chars == 0 {
         return Err("text must not be empty".to_owned());
@@ -270,18 +295,21 @@ fn validate(request: &SynthesizeRequest) -> Result<Validated, String> {
         return Err(format!("text must be at most {MAX_TEXT_CHARS} characters"));
     }
     if let Some(provider) = &request.provider {
-        match provider.as_str() {
-            PROVIDER => {}
-            "kitten" => {
-                return Err(
-                    "provider 'kitten' is not available on this service; use 'kokoro'".to_owned(),
-                );
-            }
-            other => {
+        let accepted = config
+            .tts_accepted_providers
+            .iter()
+            .any(|allowed| allowed == provider);
+        if !accepted {
+            if provider == "kitten" {
                 return Err(format!(
-                    "unknown provider '{other}'; this service serves 'kokoro'"
+                    "provider 'kitten' is not available on this service; use '{}'",
+                    config.tts_provider
                 ));
             }
+            return Err(format!(
+                "unknown provider '{provider}'; this service serves '{}'",
+                config.tts_provider
+            ));
         }
     }
     let speed = request.speed.unwrap_or(1.0);
@@ -314,7 +342,7 @@ fn validate(request: &SynthesizeRequest) -> Result<Validated, String> {
                 .voice
                 .clone()
                 .filter(|voice| !voice.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_VOICE.to_owned());
+                .unwrap_or_else(|| config.tts_default_voice.clone());
             // The voice is echoed back in a response header, so it has to be a
             // legal header value: a caller-supplied newline would otherwise turn
             // an echoed name into a 500.
@@ -332,6 +360,20 @@ fn validate(request: &SynthesizeRequest) -> Result<Validated, String> {
         },
         speed,
         master_lufs,
+        instruct: request
+            .instruct
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                request
+                    .voice_acting
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+            }),
+        lang_code: request
+            .lang_code
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
     })
 }
 
@@ -411,43 +453,108 @@ mod tests {
             output_format: None,
             ssml: None,
             master_lufs: None,
+            instruct: None,
+            voice_acting: None,
+            lang_code: None,
         }
+    }
+
+    fn config(pairs: &[(&str, &str)]) -> crate::config::Config {
+        let env: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        crate::config::Config::from_env(&env).expect("config parses")
     }
 
     #[test]
     fn an_empty_body_is_rejected() {
-        assert!(validate(&request("")).is_err());
+        assert!(validate(&request(""), &config(&[])).is_err());
     }
 
     #[test]
     fn kitten_is_named_in_the_refusal() {
         let mut req = request("hi");
         req.provider = Some("kitten".to_owned());
-        let err = validate(&req).unwrap_err();
+        let err = validate(&req, &config(&[])).unwrap_err();
         assert!(err.contains("kitten"), "{err}");
     }
 
     #[test]
+    fn a_legacy_provider_alias_is_accepted_and_errors_name_the_served_provider() {
+        let mut req = request("hi");
+        req.provider = Some("kokoro".to_owned());
+        assert!(validate(&req, &config(&[("TTS_PROVIDER", "qwen3-tts")])).is_err());
+        assert!(
+            validate(
+                &req,
+                &config(&[
+                    ("TTS_PROVIDER", "qwen3-tts"),
+                    ("TTS_ACCEPTED_PROVIDERS", "kokoro"),
+                ])
+            )
+            .is_ok()
+        );
+
+        let mut req = request("hi");
+        req.provider = Some("nope".to_owned());
+        let err = validate(&req, &config(&[("TTS_PROVIDER", "qwen3-tts")])).unwrap_err();
+        assert!(err.contains("qwen3-tts"), "{err}");
+    }
+
+    #[test]
+    fn the_default_voice_comes_from_config() {
+        let validated =
+            validate(&request("hi"), &config(&[("TTS_DEFAULT_VOICE", "aiden")])).expect("valid");
+        assert_eq!(validated.voice, "aiden");
+        let validated = validate(&request("hi"), &config(&[])).expect("valid");
+        assert_eq!(validated.voice, "af_heart");
+    }
+
+    #[test]
+    fn instruct_voice_acting_and_lang_code_reach_the_engine_body() {
+        let mut req = request("hi");
+        req.voice_acting = Some("warm and slow".to_owned());
+        req.lang_code = Some("english".to_owned());
+        let validated = validate(&req, &config(&[])).expect("valid");
+        let base = engine_base(&validated, Some("model-x"));
+        assert_eq!(base["instruct"], "warm and slow");
+        assert_eq!(base["lang_code"], "english");
+        assert_eq!(base["model"], "model-x");
+
+        let mut req = request("hi");
+        req.instruct = Some("excited".to_owned());
+        req.voice_acting = Some("ignored".to_owned());
+        let validated = validate(&req, &config(&[])).expect("valid");
+        let base = engine_base(&validated, None);
+        assert_eq!(base["instruct"], "excited");
+        assert!(base.get("lang_code").is_none());
+        assert!(base.get("model").is_none());
+    }
+
+    #[test]
     fn the_engine_sample_rate_is_the_only_one() {
+        let cfg = config(&[]);
         let mut req = request("hi");
         req.sample_rate = Some(22_050);
-        assert!(validate(&req).is_err());
+        assert!(validate(&req, &cfg).is_err());
         req.sample_rate = Some(24_000);
-        assert!(validate(&req).is_ok());
+        assert!(validate(&req, &cfg).is_ok());
     }
 
     #[test]
     fn speed_and_loudness_ranges_are_enforced() {
+        let cfg = config(&[]);
         let mut req = request("hi");
         req.speed = Some(3.0);
-        assert!(validate(&req).is_err());
+        assert!(validate(&req, &cfg).is_err());
         req.speed = Some(0.9);
-        assert!(validate(&req).is_ok());
+        assert!(validate(&req, &cfg).is_ok());
         let mut req = request("hi");
         req.master_lufs = Some(-40.0);
-        assert!(validate(&req).is_err());
+        assert!(validate(&req, &cfg).is_err());
         req.master_lufs = Some(-16.0);
-        assert!(validate(&req).is_ok());
+        assert!(validate(&req, &cfg).is_ok());
     }
 
     #[test]

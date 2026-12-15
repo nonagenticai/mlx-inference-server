@@ -66,12 +66,18 @@ pub const STREAM_CHANNEL_CAPACITY: usize = 64;
 /// How long a forwarded capability may take on this configuration.
 ///
 /// An image generation is a diffusion run plus three checkpoint loads, so a host
-/// that serves one sets its own budget (`MLXCEL_IMAGE_TIMEOUT_SECS`); everything
-/// else is seconds and keeps the tighter one, which is what frees a hung
-/// connection instead of pinning it.
-fn forward_timeout_for(capability: Capability, image_timeout: Duration) -> Duration {
+/// that serves one sets its own budget (`MLXCEL_IMAGE_TIMEOUT_SECS`); a speech
+/// synthesis call may be autoregressive and slower than Kokoro, so a host sets
+/// `MLXCEL_SPEECH_TIMEOUT_SECS`; everything else is seconds and keeps the
+/// tighter one, which is what frees a hung connection instead of pinning it.
+fn forward_timeout_for(
+    capability: Capability,
+    image_timeout: Duration,
+    speech_timeout: Duration,
+) -> Duration {
     match capability {
         Capability::Image => image_timeout,
+        Capability::Speech => speech_timeout,
         _ => FORWARD_TIMEOUT,
     }
 }
@@ -131,6 +137,8 @@ pub struct MlxcelConfig {
     pub image_model: Option<String>,
     /// Per-request budget for a forwarded image generation.
     pub image_timeout: Duration,
+    /// Per-request budget for a forwarded speech synthesis call.
+    pub speech_timeout: Duration,
     /// Capabilities this host serves. The HTTP layer mounts exactly these.
     pub capabilities: Vec<Capability>,
     /// The id this server exposes in `/v1/models` and accepts from clients.
@@ -201,6 +209,7 @@ impl MlxcelConfig {
             reranker_model: config.mlxcel_reranker_model.clone(),
             image_model: config.mlxcel_image_model.clone(),
             image_timeout: config.mlxcel_image_timeout,
+            speech_timeout: config.mlxcel_speech_timeout,
             capabilities: config.mlxcel_capabilities.clone(),
             model_id,
             port: config.mlxcel_port,
@@ -226,6 +235,7 @@ impl MlxcelConfig {
             reranker_model: None,
             image_model: None,
             image_timeout: crate::config::DEFAULT_IMAGE_TIMEOUT,
+            speech_timeout: crate::config::DEFAULT_MLXCEL_SPEECH_TIMEOUT,
             capabilities: vec![Capability::Chat],
             model_id: model_id.into(),
             port: 0,
@@ -925,7 +935,11 @@ impl Worker for MlxcelWorker {
             .client
             .post(format!("{}{}", self.cfg.base_url, capability.engine_path()))
             .body(body)
-            .timeout(forward_timeout_for(capability, self.cfg.image_timeout));
+            .timeout(forward_timeout_for(
+                capability,
+                self.cfg.image_timeout,
+                self.cfg.speech_timeout,
+            ));
         if let Some(content_type) = request.content_type {
             builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
         }
