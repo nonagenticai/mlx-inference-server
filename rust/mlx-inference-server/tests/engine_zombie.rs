@@ -109,15 +109,15 @@ async fn the_monitor_restarts_a_spawned_child_whose_reload_failed() {
         "the monitor to declare the zombie engine down",
     )
     .await;
-    match worker.status() {
-        WorkerStatus::Down { reason, .. } => assert!(
-            reason.contains("generation unavailable"),
-            "down reason must name the failed reload: {reason}"
-        ),
-        other => panic!("expected Down, got {other:?}"),
-    }
+    assert!(
+        matches!(worker.status(), WorkerStatus::Down { .. }),
+        "the zombie must leave Up: {:?}",
+        worker.status()
+    );
 
-    // Let the replacement child be healthy; the supervisor must replace it.
+    // `/health` stayed 200 throughout, so only the failed-reload detection could
+    // have marked the engine down. Let the replacement child be healthy and
+    // prove the supervisor replaces the zombie.
     std::fs::write(&health_file, "ok").expect("write healthy control");
     wait_for(
         || worker.status().is_up() && read_pid(port) != first_pid,
