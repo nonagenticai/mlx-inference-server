@@ -91,8 +91,13 @@ seconds to a minute; `/health/live` answers immediately while `/health` reports
 `running`, `parking`, `parked` or `waking`, `parked` is true only while the engine child is
 stopped and held for a wake, and `is_sleeping` mirrors the engine's own
 `is_sleeping` field (the chat batch worker slumbering under `MLXCEL_SLEEP_IDLE_SECS`),
-cached from the health monitor's existing `/health` probes so serving `/health` never
-adds an engine request or wakes a parked child. `/metrics` appends the idle families after
+cached from the health monitor's `/health` and `/props` probes so serving `/health` never
+adds an engine request or wakes a parked child. On a chat host the monitor also reads
+`/props` after a healthy `/health`: `capabilities.generation: false` while `is_sleeping`
+is false (mlxcel's failed sleep-wake reload zombie) counts as a failed probe, so the
+supervisor restarts a spawned child after `MLXCEL_HEALTH_FAILURES` consecutive failures.
+Normal sleep keeps `capabilities.generation: true` and is not a failure; non-chat hosts
+are not probed. `/metrics` appends the idle families after
 the frozen reference families: `mlx_inference_worker_parked` (0/1; 1 only while `parked`),
 `mlx_inference_idle_parks_total`, `mlx_inference_idle_wakes_total`,
 `mlx_inference_idle_wake_seconds` (duration of the last completed wake) and
@@ -174,14 +179,14 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_API_KEY` | `mlx-inference-local` | Bearer the engine requires on loopback |
 | `MLXCEL_READY_TIMEOUT_SECS` | `300` | Bound on a cold model load |
 | `MLXCEL_SPAWN` | `true` | `false` connects to an externally managed engine (no supervisor, so `MLXCEL_IDLE_PARK_SECS` is rejected) |
-| `MLXCEL_HEALTH_INTERVAL_SECS` | `15` | Gap between engine `/health` probes; `0` disables monitoring |
-| `MLXCEL_HEALTH_FAILURES` | `3` | Consecutive failed probes before the engine is declared down |
+| `MLXCEL_HEALTH_INTERVAL_SECS` | `15` | Gap between engine health probes; on chat hosts a healthy `/health` is followed by `/props` (snapshot route, does not wake a sleeping engine); `0` disables monitoring |
+| `MLXCEL_HEALTH_FAILURES` | `3` | Consecutive failed probes before the engine is declared down (including `/props` reporting generation unavailable while awake) |
 | `SHUTDOWN_GRACE_SECS` | `30` | In-flight responses may finish this long after SIGTERM |
 | `MLXCEL_STOP_TIMEOUT_SECS` | `35` | Engine must exit this long after SIGTERM, else SIGKILL |
 | `MLXCEL_WATCHDOG_KILL_SECS` | `10` | A watchdog restart waits this long after SIGTERM, then SIGKILLs |
 | `MLXCEL_GENERATE_TIMEOUT_SECS` | `60` | Budget on time-to-headers for a chat generation (the stream itself is not cut) |
 | `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
-| `MLXCEL_SLEEP_IDLE_SECS` | — | **Spawned chat/vision hosts only.** When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+). Its `is_sleeping` report is cached by the health monitor and exposed on `/health` and `/metrics` (`mlx_inference_worker_sleeping`). Rejected at startup on an image-only host, which has no batch worker to sleep |
+| `MLXCEL_SLEEP_IDLE_SECS` | — | **Spawned chat/vision hosts only.** When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+). Its `is_sleeping` report is cached by the health monitor and exposed on `/health` and `/metrics` (`mlx_inference_worker_sleeping`). A failed wake reload that leaves `/health` at 200 while `/props` reports generation unavailable is detected by the monitor as a failed probe and the child is restarted. Rejected at startup on an image-only host, which has no batch worker to sleep |
 | `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | **Spawned children only (`MLXCEL_SPAWN=true`).** Front-side idle park: stop the engine after N idle seconds with no in-flight request and respawn on the next `generate`/`forward`. Rejected at startup with `MLXCEL_SPAWN=false`. `/v1/models`, `/health` and `/health/ready` stay green through `Parking`, `Parked` and `Waking`; `/v1/messages/count_tokens` during a park answers 503 `overloaded_error` and does not wake the child. State, counters and the last wake duration are exposed on `/health` (`worker_state`, `parked`) and `/metrics`; the idle task and parked supervisor wait on watches/deadlines instead of polling |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |

@@ -266,6 +266,16 @@ impl MlxcelConfig {
         self.health_failures = failures;
         self
     }
+
+    /// True when this host serves chat generation and was given a checkpoint.
+    ///
+    /// Only a chat engine can enter the failed-reload zombie state; image,
+    /// embedding, rerank and speech-only hosts legitimately report
+    /// `capabilities.generation: false` on `/props`, so they are never probed
+    /// for it.
+    fn is_chat_capable(&self) -> bool {
+        self.capabilities.contains(&Capability::Chat) && self.model_path.is_some()
+    }
 }
 
 // The front-side idle lifecycle states live in the public [`WorkerState`] enum
@@ -522,6 +532,87 @@ async fn stop_child(child: &mut tokio::process::Child, grace: Duration) {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+}
+
+/// Outcome of one engine health-monitor probe.
+enum ProbeFailure {
+    /// `/health` did not answer healthy.
+    Health(WorkerError),
+    /// `/props` reports the failed-reload zombie: `/health` is 200 but the
+    /// generation worker is unavailable.
+    GenerationUnavailable(String),
+}
+
+impl ProbeFailure {
+    fn reason(&self) -> String {
+        match self {
+            Self::Health(err) => err.to_string(),
+            Self::GenerationUnavailable(detail) => {
+                format!("engine reports generation unavailable: {detail}")
+            }
+        }
+    }
+}
+
+/// Keys a `/props` payload may use to report a failed sleep-wake reload.
+const RELOAD_ERROR_KEYS: [&str; 5] = [
+    "reload_error",
+    "last_reload_error",
+    "sleep_reload_error",
+    "wake_reload_error",
+    "reload_failed",
+];
+
+/// Why `/props` says the engine cannot generate, if it does.
+///
+/// mlxcel 0.8.1 leaves `loaded` true after an idle-sleep wake reload fails, so
+/// `/health` keeps answering 200 while `chat_unavailable` makes `/props` report
+/// `capabilities.generation: false`. Normal sleep reports `is_sleeping: true`
+/// and keeps `capabilities.generation: true`, so sleep is never a failure.
+fn generation_unavailable_reason(body: &Value) -> Option<String> {
+    if let Some(indicator) = reload_error_indicator(body) {
+        return Some(format!("reload-error indicator present: {indicator}"));
+    }
+    let sleeping = body
+        .get("is_sleeping")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let generation = body
+        .pointer("/capabilities/generation")
+        .and_then(Value::as_bool);
+    if !sleeping && generation == Some(false) {
+        return Some("capabilities.generation is false while the engine is awake".to_owned());
+    }
+    None
+}
+
+fn reload_error_indicator(body: &Value) -> Option<String> {
+    fn present(key: &str, value: &Value) -> Option<String> {
+        match value {
+            Value::Bool(true) => Some(key.to_owned()),
+            Value::String(text) if !text.trim().is_empty() => Some(format!("{key}={text}")),
+            Value::Array(items) if !items.is_empty() => Some(key.to_owned()),
+            Value::Object(map) if !map.is_empty() => Some(key.to_owned()),
+            _ => None,
+        }
+    }
+    for key in RELOAD_ERROR_KEYS {
+        if let Some(value) = body.get(key)
+            && let Some(found) = present(key, value)
+        {
+            return Some(found);
+        }
+    }
+    if let Some(capabilities) = body.get("capabilities").and_then(Value::as_object) {
+        for key in RELOAD_ERROR_KEYS {
+            if let Some(value) = capabilities.get(key)
+                && let Some(found) = present(key, value)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 impl MlxcelWorker {
@@ -1091,6 +1182,13 @@ impl MlxcelWorker {
     /// engine which is still alive but no longer answering: the supervisor sees
     /// only `child.wait()`, which a wedged process never returns.
     ///
+    /// On a `/health`-healthy chat engine the probe also reads `/props` (a
+    /// snapshot route that does not wake a sleeping engine). A failed
+    /// sleep-wake reload in mlxcel 0.8.1 leaves `/health` at 200 while
+    /// `capabilities.generation` turns false and `is_sleeping` is false — a
+    /// zombie that would otherwise never be restarted. Normal sleep keeps
+    /// `capabilities.generation` true, so `is_sleeping: true` is not a failure.
+    ///
     /// On the failure threshold the status becomes `Down` and, for a spawned
     /// child, a stop is requested. The supervisor owns the `Child`, so it is the
     /// only task that signals it: it tries SIGTERM, waits the watchdog's grace,
@@ -1122,7 +1220,32 @@ impl MlxcelWorker {
                     continue;
                 }
                 let was_up = worker.status().is_up();
-                let ping = worker.ping().await;
+                if worker.cfg.spawn && !was_up {
+                    // The supervisor owns a spawned child's startup and
+                    // restart, including its readiness probes. Probing here
+                    // would duplicate those and could consume an engine's
+                    // limited startup probe allowance; wait until the
+                    // supervisor marks the child up.
+                    failures = 0;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
+                    }
+                    continue;
+                }
+                let mut probe = match worker.ping().await {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(ProbeFailure::Health(err)),
+                };
+                if probe.is_ok()
+                    && worker.cfg.is_chat_capable()
+                    && worker.idle.phase() == WorkerState::Running
+                {
+                    probe = worker
+                        .probe_generation()
+                        .await
+                        .map_err(ProbeFailure::GenerationUnavailable);
+                }
                 if worker.idle.phase() != WorkerState::Running {
                     // A park started while the probe was in flight; ignore its
                     // outcome and let the idle transition own the state.
@@ -1134,7 +1257,7 @@ impl MlxcelWorker {
                     }
                     continue;
                 }
-                match ping {
+                match probe {
                     Ok(()) => {
                         failures = 0;
                         if !was_up && !worker.cfg.spawn {
@@ -1145,20 +1268,44 @@ impl MlxcelWorker {
                             );
                         }
                     }
-                    Err(err) => {
+                    Err(failure) => {
                         if was_up {
                             failures += 1;
                             if failures >= worker.cfg.health_failures {
-                                let reason = format!("health probe failed {failures} times: {err}");
+                                let reason = format!(
+                                    "health probe failed {failures} times: {}",
+                                    failure.reason()
+                                );
                                 worker.set_status(WorkerStatus::Down {
                                     since: SystemTime::now(),
-                                    reason: reason.clone(),
+                                    reason,
                                 });
-                                tracing::error!(
-                                    failures,
-                                    error = %err,
-                                    "mlxcel stopped answering health probes"
-                                );
+                                match &failure {
+                                    ProbeFailure::GenerationUnavailable(detail) => {
+                                        if worker.cfg.spawn {
+                                            tracing::warn!(
+                                                port = worker.cfg.port,
+                                                failures,
+                                                detail = %detail,
+                                                "engine reports generation unavailable; restarting child"
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                port = worker.cfg.port,
+                                                failures,
+                                                detail = %detail,
+                                                "engine reports generation unavailable; marking engine down"
+                                            );
+                                        }
+                                    }
+                                    ProbeFailure::Health(err) => {
+                                        tracing::error!(
+                                            failures,
+                                            error = %err,
+                                            "mlxcel stopped answering health probes"
+                                        );
+                                    }
+                                }
                                 if worker.cfg.spawn {
                                     worker.request_child_stop();
                                 }
@@ -1304,6 +1451,61 @@ impl MlxcelWorker {
                 "mlxcel /health returned {status}"
             )))
         }
+    }
+
+    /// Extra probe for a `/health`-healthy chat engine: ask `/props` whether
+    /// generation is actually available.
+    ///
+    /// `/props` answers from engine snapshots and does not wake a sleeping
+    /// engine, so calling it from the monitor cannot defeat
+    /// `--sleep-idle-seconds`. The probe also refreshes the cached
+    /// `is_sleeping` report. A `/props` request that cannot be completed is
+    /// inconclusive (an older or non-mlxcel engine) and does not fail the
+    /// health probe; only a definite failed-reload report does.
+    async fn probe_generation(&self) -> Result<(), String> {
+        let request = match self.get("/props") {
+            Ok(request) => request.timeout(Duration::from_secs(2)),
+            Err(err) => {
+                tracing::debug!(error = %err, "mlxcel /props probe skipped");
+                return Ok(());
+            }
+        };
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "mlxcel /props probe failed; skipping generation check"
+                );
+                return Ok(());
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            tracing::debug!(
+                %status,
+                "mlxcel /props answered with an error; skipping generation check"
+            );
+            return Ok(());
+        }
+        let body: Value = match response.json().await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "mlxcel /props body unreadable; skipping generation check"
+                );
+                return Ok(());
+            }
+        };
+        let sleeping = body
+            .get("is_sleeping")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // `/props` is the authoritative sleep report on mlxcel; keep `/health`
+        // and `/metrics` in step with it.
+        self.engine_sleeping.store(sleeping, Ordering::Relaxed);
+        generation_unavailable_reason(&body).map_or(Ok(()), Err)
     }
 
     fn get(&self, path: &str) -> Result<reqwest::RequestBuilder, WorkerError> {
@@ -2388,5 +2590,91 @@ mod tests {
             without,
             "a body with no model field is already correct"
         );
+    }
+
+    #[test]
+    fn a_failed_reload_zombie_is_detected_from_props() {
+        let body = json!({
+            "is_sleeping": false,
+            "capabilities": {"generation": false},
+        });
+        let reason = generation_unavailable_reason(&body).expect("zombie must be detected");
+        assert!(reason.contains("generation"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn normal_running_and_sleeping_engines_are_not_flagged() {
+        let awake = json!({
+            "is_sleeping": false,
+            "capabilities": {"generation": true},
+        });
+        assert!(generation_unavailable_reason(&awake).is_none());
+
+        let sleeping = json!({
+            "is_sleeping": true,
+            "capabilities": {"generation": true},
+        });
+        assert!(
+            generation_unavailable_reason(&sleeping).is_none(),
+            "normal sleep keeps generation available"
+        );
+
+        let without_capabilities = json!({"is_sleeping": false});
+        assert!(
+            generation_unavailable_reason(&without_capabilities).is_none(),
+            "an extension key the engine does not report is not evidence of a zombie"
+        );
+    }
+
+    #[test]
+    fn a_reload_error_indicator_fails_the_probe() {
+        let nested = json!({
+            "is_sleeping": true,
+            "capabilities": {"generation": true, "reload_error": "model load failed"},
+        });
+        let reason = generation_unavailable_reason(&nested).expect("nested indicator flagged");
+        assert!(
+            reason.contains("reload_error"),
+            "unexpected reason: {reason}"
+        );
+
+        let top_level = json!({
+            "is_sleeping": false,
+            "reload_failed": true,
+            "capabilities": {"generation": true},
+        });
+        assert!(generation_unavailable_reason(&top_level).is_some());
+
+        let cleared = json!({
+            "is_sleeping": false,
+            "reload_error": "",
+            "reload_failed": false,
+            "capabilities": {"generation": true},
+        });
+        assert!(
+            generation_unavailable_reason(&cleared).is_none(),
+            "an empty or false indicator is not a reload failure"
+        );
+    }
+
+    #[test]
+    fn only_chat_hosts_run_the_generation_probe() {
+        let chat = MlxcelConfig::from_config(&config_with(&[("MODELS", "mlx-community/Qwen3-4B")]))
+            .expect("mlxcel config");
+        assert!(chat.is_chat_capable());
+
+        let speech = MlxcelConfig::from_config(&config_with(&[
+            ("MODELS", "tts-model"),
+            ("MLXCEL_CAPABILITIES", "speech"),
+        ]))
+        .expect("mlxcel config");
+        assert!(!speech.is_chat_capable());
+
+        let image = MlxcelConfig::from_config(&config_with(&[
+            ("MLXCEL_CAPABILITIES", "image"),
+            ("MLXCEL_IMAGE_MODEL", "/models/moss-compact"),
+        ]))
+        .expect("mlxcel config");
+        assert!(!image.is_chat_capable());
     }
 }

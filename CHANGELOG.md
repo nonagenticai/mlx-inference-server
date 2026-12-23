@@ -70,6 +70,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The health monitor detects mlxcel 0.8.1's failed sleep-wake reload zombie. On a
+  chat-capable host, after `/health` answers healthy it also reads `/props` (a snapshot
+  route that does not wake a sleeping engine). `capabilities.generation: false` while
+  `is_sleeping: false` (or a reload-error indicator) counts as a failed probe, so after
+  `MLXCEL_HEALTH_FAILURES` consecutive failures the worker marks the engine `Down` and the
+  supervisor restarts the spawned child. Normal sleep (`is_sleeping: true`, generation
+  still true) is not flagged; `MLXCEL_SPAWN=false` engines are marked down/up without a
+  restart, and non-chat sidecars (image, embedding, rerank, speech) are not probed.
 - `deploy/start.sh` supports an externally managed speech engine (`MLXCEL_SPAWN=false`): it no
   longer requires the `mlxcel-server` binary or refuses to start when the external engine already
   holds `MLXCEL_PORT` (the TTS sidecar does by design). `PORT` is still checked.

@@ -5,6 +5,7 @@
 //! model records, request body, SSE frames, the synthesised usage object,
 //! cancellation and error paths — is pinned without a 22.8 GB model.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mlx_inference_server::capability::Capability;
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 use mlx_inference_server::worker::{
     DeltaField, GenerateParams, GenerateRequest, GenerateStream, Worker, WorkerEvent, WorkerStatus,
@@ -32,15 +34,27 @@ struct Peer {
     /// they arrive as separate network reads (the UTF-8 boundary test).
     chunks: Option<Arc<Vec<Vec<u8>>>>,
     /// Flip to false to make `/health` answer 503 (the watchdog test).
-    health_ok: Arc<std::sync::atomic::AtomicBool>,
+    health_ok: Arc<AtomicBool>,
+    /// `/props` capability and sleep report, controllable per test.
+    props_generation: Arc<AtomicBool>,
+    props_sleeping: Arc<AtomicBool>,
+    props_requests: Arc<AtomicUsize>,
 }
 
 async fn health(State(peer): State<Peer>) -> Response {
-    if peer.health_ok.load(std::sync::atomic::Ordering::SeqCst) {
+    if peer.health_ok.load(Ordering::SeqCst) {
         (StatusCode::OK, r#"{"status":"ok"}"#).into_response()
     } else {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
+}
+
+async fn props(State(peer): State<Peer>) -> Json<Value> {
+    peer.props_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "is_sleeping": peer.props_sleeping.load(Ordering::SeqCst),
+        "capabilities": {"generation": peer.props_generation.load(Ordering::SeqCst)},
+    }))
 }
 
 async fn models(State(peer): State<Peer>) -> Json<Value> {
@@ -91,6 +105,7 @@ async fn chat(State(peer): State<Peer>, Json(body): Json<Value>) -> Response {
 fn peer_app(peer: Peer) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/props", get(props))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .with_state(peer)
@@ -120,15 +135,18 @@ async fn spawn_peer(
         hold,
         n_ctx: 262_144,
         chunks: None,
-        health_ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        health_ok: Arc::new(AtomicBool::new(true)),
+        props_generation: Arc::new(AtomicBool::new(true)),
+        props_sleeping: Arc::new(AtomicBool::new(false)),
+        props_requests: Arc::new(AtomicUsize::new(0)),
     };
     let base = spawn_app(peer_app(peer)).await;
     (base, captured)
 }
 
 /// A peer whose `/health` can be flipped between 200 and 503.
-async fn spawn_health_peer() -> (String, Arc<std::sync::atomic::AtomicBool>) {
-    let health_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+async fn spawn_health_peer() -> (String, Arc<AtomicBool>) {
+    let health_ok = Arc::new(AtomicBool::new(true));
     let peer = Peer {
         captured: Arc::new(Mutex::new(None)),
         script: Arc::new(String::new()),
@@ -137,6 +155,9 @@ async fn spawn_health_peer() -> (String, Arc<std::sync::atomic::AtomicBool>) {
         n_ctx: 262_144,
         chunks: None,
         health_ok: Arc::clone(&health_ok),
+        props_generation: Arc::new(AtomicBool::new(true)),
+        props_sleeping: Arc::new(AtomicBool::new(false)),
+        props_requests: Arc::new(AtomicUsize::new(0)),
     };
     (spawn_app(peer_app(peer)).await, health_ok)
 }
@@ -150,9 +171,44 @@ async fn spawn_chunked_peer(chunks: Vec<Vec<u8>>) -> String {
         hold: false,
         n_ctx: 262_144,
         chunks: Some(Arc::new(chunks)),
-        health_ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        health_ok: Arc::new(AtomicBool::new(true)),
+        props_generation: Arc::new(AtomicBool::new(true)),
+        props_sleeping: Arc::new(AtomicBool::new(false)),
+        props_requests: Arc::new(AtomicUsize::new(0)),
     };
     spawn_app(peer_app(peer)).await
+}
+
+struct PropsPeer {
+    base: String,
+    generation: Arc<AtomicBool>,
+    sleeping: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+}
+
+/// A peer whose `/props` generation/sleep report can be flipped, counting probes.
+async fn spawn_props_peer() -> PropsPeer {
+    let generation = Arc::new(AtomicBool::new(true));
+    let sleeping = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let peer = Peer {
+        captured: Arc::new(Mutex::new(None)),
+        script: Arc::new(String::new()),
+        status: StatusCode::OK,
+        hold: false,
+        n_ctx: 262_144,
+        chunks: None,
+        health_ok: Arc::new(AtomicBool::new(true)),
+        props_generation: Arc::clone(&generation),
+        props_sleeping: Arc::clone(&sleeping),
+        props_requests: Arc::clone(&requests),
+    };
+    PropsPeer {
+        base: spawn_app(peer_app(peer)).await,
+        generation,
+        sleeping,
+        requests,
+    }
 }
 
 fn worker(base_url: String) -> Arc<MlxcelWorker> {
@@ -802,4 +858,160 @@ async fn external_engine_is_connecting_until_it_answers() {
     let (base, _captured) = spawn_peer("", StatusCode::OK, false).await;
     let live = MlxcelWorker::start(MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit"));
     assert!(live.await_up(Duration::from_secs(5)).await);
+}
+
+/// A running chat engine whose `/props` reports generation available stays up,
+/// and a normally sleeping one (`is_sleeping: true`, generation still true) is
+/// not treated as a failure.
+#[tokio::test]
+async fn a_healthy_and_a_normally_sleeping_engine_are_not_flagged() {
+    let PropsPeer {
+        base,
+        generation,
+        sleeping,
+        requests,
+    } = spawn_props_peer().await;
+    assert!(generation.load(Ordering::SeqCst));
+    let worker = MlxcelWorker::start(
+        MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit")
+            .with_health_monitor(Duration::from_millis(20), 2),
+    );
+    assert!(worker.await_up(Duration::from_secs(5)).await);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(worker.status().is_up(), "running engine stays healthy");
+    assert!(
+        requests.load(Ordering::SeqCst) >= 1,
+        "the monitor queried /props"
+    );
+
+    sleeping.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !worker.snapshot().sleeping {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("/props is_sleeping is cached for /health");
+    assert!(
+        worker.status().is_up(),
+        "normal engine sleep is not a failed reload"
+    );
+    worker.shutdown();
+}
+
+/// mlxcel 0.8.1's failed-reload zombie: `/health` answers 200, but `/props`
+/// reports `capabilities.generation: false` while awake. The monitor marks an
+/// external engine Down; with no child to restart (`MLXCEL_SPAWN=false`), it
+/// comes back Up when generation returns.
+#[tokio::test]
+async fn a_failed_reload_zombie_marks_an_external_engine_down_and_up_again() {
+    let PropsPeer {
+        base,
+        generation,
+        sleeping,
+        requests,
+    } = spawn_props_peer().await;
+    let worker = MlxcelWorker::start(
+        MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit")
+            .with_health_monitor(Duration::from_millis(20), 2),
+    );
+    assert!(worker.await_up(Duration::from_secs(5)).await);
+
+    generation.store(false, Ordering::SeqCst);
+    sleeping.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.status().is_up() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the monitor declares the zombie engine down");
+    match worker.status() {
+        WorkerStatus::Down { reason, .. } => assert!(
+            reason.contains("generation unavailable"),
+            "down reason must name the failed reload: {reason}"
+        ),
+        other => panic!("expected Down, got {other:?}"),
+    }
+    assert!(requests.load(Ordering::SeqCst) >= 2);
+    assert!(
+        !worker.snapshot().sleeping,
+        "the zombie is awake, not sleeping"
+    );
+
+    generation.store(true, Ordering::SeqCst);
+    assert!(
+        worker.await_up(Duration::from_secs(5)).await,
+        "an external engine returns to up once it can generate again"
+    );
+    worker.shutdown();
+}
+
+/// Non-chat sidecars (external TTS is `MLXCEL_CAPABILITIES=speech`) are never
+/// probed on `/props`, so a missing or negative generation capability cannot
+/// mark them down.
+#[tokio::test]
+async fn a_non_chat_sidecar_is_not_probed_on_props() {
+    let PropsPeer {
+        base,
+        generation,
+        sleeping: _sleeping,
+        requests,
+    } = spawn_props_peer().await;
+    generation.store(false, Ordering::SeqCst);
+    let mut config =
+        MlxcelConfig::for_test(base, "tts-model").with_health_monitor(Duration::from_millis(20), 2);
+    config.capabilities = vec![Capability::Speech];
+    let worker = MlxcelWorker::start(config);
+    assert!(worker.await_up(Duration::from_secs(5)).await);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        worker.status().is_up(),
+        "a speech sidecar has no generation capability to lose"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "/props must not be queried for a non-chat host"
+    );
+    worker.shutdown();
+}
+
+/// On a chat host that still exposes `/health` but not `/props` (older engine
+/// or a stripped test peer), the extra probe is inconclusive and must not mark
+/// a healthy engine down.
+#[tokio::test]
+async fn a_missing_props_endpoint_does_not_fail_a_healthy_engine() {
+    let peer = Peer {
+        captured: Arc::new(Mutex::new(None)),
+        script: Arc::new(String::new()),
+        status: StatusCode::OK,
+        hold: false,
+        n_ctx: 262_144,
+        chunks: None,
+        health_ok: Arc::new(AtomicBool::new(true)),
+        props_generation: Arc::new(AtomicBool::new(false)),
+        props_sleeping: Arc::new(AtomicBool::new(false)),
+        props_requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(peer);
+    let base = spawn_app(app).await;
+
+    let worker = MlxcelWorker::start(
+        MlxcelConfig::for_test(base, "mlx-community/AREX-2-6bit")
+            .with_health_monitor(Duration::from_millis(20), 2),
+    );
+    assert!(worker.await_up(Duration::from_secs(5)).await);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        worker.status().is_up(),
+        "a 404 on /props is inconclusive, not a zombie"
+    );
+    worker.shutdown();
 }

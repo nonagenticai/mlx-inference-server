@@ -7,9 +7,13 @@
 //!
 //! Idle-park mode (`MLXCEL_STUB_HEALTH_OK=1`, `MLXCEL_STUB_IGNORE_SIGTERM=0`):
 //! `/health` stays 200 unless `MLXCEL_STUB_HEALTH_FILE` names a file whose
-//! contents are `fail`, and SIGTERM terminates the child normally. It also
-//! answers `/v1/models`, `/v1/chat/completions`, `/tokenize` and generic POST
-//! routes so the worker's generate/forward paths work end to end.
+//! contents are `fail`, and SIGTERM terminates the child normally. The same
+//! control file drives `/props`: `zombie` reports `capabilities.generation:
+//! false` while awake (the failed sleep-wake reload), `sleeping` reports
+//! `is_sleeping: true` with generation available, and `ok` reports running with
+//! generation available. It also answers `/v1/models`, `/v1/chat/completions`,
+//! `/tokenize` and generic POST routes so the worker's generate/forward paths
+//! work end to end.
 //!
 //! It is a bin target rather than an example so `CARGO_BIN_EXE_<name>` names it
 //! for the integration tests. Nothing in the server path uses it.
@@ -99,6 +103,32 @@ fn main() {
                         r#"{"status":"error"}"#.to_owned(),
                     )
                 }
+            }
+            "/props" => {
+                // `zombie` is mlxcel 0.8.1's failed sleep-wake reload: `/health`
+                // still answers 200, `is_sleeping` is false and generation is
+                // unavailable. `sleeping` keeps generation available.
+                let (generation, sleeping) = if health_ok_mode {
+                    match &health_file {
+                        Some(path) => match std::fs::read_to_string(path) {
+                            Ok(control) => {
+                                let control = control.trim();
+                                (control != "zombie", control == "sleeping")
+                            }
+                            Err(_) => (true, false),
+                        },
+                        None => (true, false),
+                    }
+                } else {
+                    (true, false)
+                };
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"is_sleeping":{sleeping},"capabilities":{{"generation":{generation}}}}}"#
+                    ),
+                )
             }
             "/v1/models" => (
                 "200 OK",
