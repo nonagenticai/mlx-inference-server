@@ -40,7 +40,7 @@ use crate::media_gateway::{self, MAX_IMAGE_BYTES, MediaLimits, ReqwestTransport}
 use crate::worker::{GenerateParams, GenerateRequest, WorkerEvent};
 
 use super::AppState;
-use super::models::{Catalog, worker_unavailable};
+use super::models::{Catalog, worker_request_unavailable, worker_unavailable};
 
 /// The prompt the reference sends with every page.
 pub const OCR_PROMPT: &str = "OCR:";
@@ -826,7 +826,7 @@ pub async fn ocr_page(app: &AppState, model: &str, data_url: &str) -> Result<Str
             params,
         })
         .await
-        .map_err(worker_unavailable)?;
+        .map_err(worker_request_unavailable)?;
 
     let mut stream = stream;
     let mut text = String::new();

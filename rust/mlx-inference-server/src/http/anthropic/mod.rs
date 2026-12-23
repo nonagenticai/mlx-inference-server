@@ -53,7 +53,7 @@ use crate::media_gateway::{MediaLimits, ReqwestFetcher, normalize_message_images
 use crate::worker::GenerateRequest;
 
 use super::AppState;
-use super::models::{Catalog, worker_unavailable};
+use super::models::{Catalog, worker_request_unavailable, worker_unavailable};
 use super::new_hex_id;
 
 pub use count_tokens::count_tokens;
@@ -162,7 +162,7 @@ async fn message_response(
             params,
         })
         .await
-        .map_err(worker_unavailable)?;
+        .map_err(worker_request_unavailable)?;
 
     let context = MessageContext {
         id: new_hex_id("msg_", 24),

@@ -78,6 +78,11 @@ pub const DEFAULT_MLXCEL_WATCHDOG_KILL: Duration = Duration::from_secs(10);
 /// An autoregressive engine (Qwen3-TTS) is slower, so a host sets its own
 /// budget with `MLXCEL_SPEECH_TIMEOUT_SECS`.
 pub const DEFAULT_MLXCEL_SPEECH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Overall budget for one speech request: GPU-lock wait plus every engine
+/// piece the request is chunked into. The shortest caller gives up at 180 s,
+/// so 150 s leaves a margin to return a clean 504 instead of a dropped
+/// connection; the conveyor's 600 s budget has more room still.
+pub const DEFAULT_TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
 /// The provider name the speech routes report and validate by default.
 pub const DEFAULT_TTS_PROVIDER: &str = "kokoro";
 /// The default voice when a caller names none (`af_heart` for Kokoro).
@@ -206,6 +211,10 @@ pub struct Config {
     /// `MLXCEL_SPEECH_TIMEOUT_SECS`: per-request budget for one forwarded
     /// speech synthesis call.
     pub mlxcel_speech_timeout: Duration,
+    /// `TTS_REQUEST_TIMEOUT_SECS`: overall budget for one speech request —
+    /// the shared GPU-lock wait plus every chunk transmitted under it. Must
+    /// stay under the shortest caller's deadline (180 s).
+    pub tts_request_timeout: Duration,
     /// `MLXCEL_SLEEP_IDLE_SECS`: when set, the spawned engine is passed
     /// `--sleep-idle-seconds N` so the chat/vision batch worker unloads its
     /// weights and caches after N idle seconds and reloads on the next request.
@@ -363,6 +372,17 @@ impl Config {
             }
             timeout
         };
+        let tts_request_timeout = {
+            let timeout =
+                parse_seconds(env, "TTS_REQUEST_TIMEOUT_SECS", DEFAULT_TTS_REQUEST_TIMEOUT)?;
+            if timeout.is_zero() {
+                return Err(ConfigError::InvalidSeconds {
+                    key: "TTS_REQUEST_TIMEOUT_SECS",
+                    value: "0".to_owned(),
+                });
+            }
+            timeout
+        };
         let mlxcel_sleep_idle_secs = match raw_non_empty(env, "MLXCEL_SLEEP_IDLE_SECS") {
             Some(raw) => {
                 let secs = raw
@@ -501,6 +521,7 @@ impl Config {
             tts_accepted_providers,
             tts_engine_max_chars,
             mlxcel_speech_timeout,
+            tts_request_timeout,
             mlxcel_sleep_idle_secs,
             mlxcel_idle_park,
         })
@@ -833,6 +854,7 @@ mod tests {
         assert_eq!(cfg.tts_accepted_providers, vec!["kokoro"]);
         assert_eq!(cfg.tts_engine_max_chars, DEFAULT_TTS_ENGINE_MAX_CHARS);
         assert_eq!(cfg.mlxcel_speech_timeout, DEFAULT_MLXCEL_SPEECH_TIMEOUT);
+        assert_eq!(cfg.tts_request_timeout, DEFAULT_TTS_REQUEST_TIMEOUT);
         assert_eq!(cfg.mlxcel_sleep_idle_secs, None);
         assert_eq!(cfg.mlxcel_idle_park, Duration::ZERO);
 
@@ -842,6 +864,7 @@ mod tests {
             ("TTS_ACCEPTED_PROVIDERS", "kokoro, qwen3-tts"),
             ("TTS_ENGINE_MAX_CHARS", "1200"),
             ("MLXCEL_SPEECH_TIMEOUT_SECS", "600"),
+            ("TTS_REQUEST_TIMEOUT_SECS", "90"),
         ]))
         .expect("config parses");
         assert_eq!(cfg.tts_provider, "qwen3-tts");
@@ -850,6 +873,7 @@ mod tests {
         assert_eq!(cfg.tts_accepted_providers, vec!["qwen3-tts", "kokoro"]);
         assert_eq!(cfg.tts_engine_max_chars, 1200);
         assert_eq!(cfg.mlxcel_speech_timeout, Duration::from_secs(600));
+        assert_eq!(cfg.tts_request_timeout, Duration::from_secs(90));
 
         let cfg = Config::from_env(&env(&[
             ("TTS_PROVIDER", "qwen3-tts"),
@@ -864,6 +888,8 @@ mod tests {
             ("TTS_ENGINE_MAX_CHARS", "10001"),
             ("MLXCEL_SPEECH_TIMEOUT_SECS", "0"),
             ("MLXCEL_SPEECH_TIMEOUT_SECS", "soon"),
+            ("TTS_REQUEST_TIMEOUT_SECS", "0"),
+            ("TTS_REQUEST_TIMEOUT_SECS", "soon"),
         ] {
             assert_eq!(
                 Config::from_env(&env(&[(key, value)])).unwrap_err(),

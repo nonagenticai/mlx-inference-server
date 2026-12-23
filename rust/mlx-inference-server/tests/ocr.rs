@@ -23,8 +23,8 @@ use tower::ServiceExt;
 use mlx_inference_server::config::Config;
 use mlx_inference_server::http::{AppState, router};
 use mlx_inference_server::worker::{
-    DeltaField, GenerateRequest, GenerateStream, ModelRecord, Worker, WorkerError, WorkerEvent,
-    WorkerStatus,
+    CancelTarget, DeltaField, GenerateRequest, GenerateStream, ModelRecord, Worker, WorkerError,
+    WorkerEvent, WorkerStatus,
 };
 
 struct FakeWorker {
@@ -310,4 +310,66 @@ async fn a_page_selection_over_the_cap_is_rejected_before_the_engine() {
     let message = body["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("OCR_MAX_PAGES"), "{message}");
     assert_eq!(worker.calls(), 0, "no document work before the cap check");
+}
+
+#[derive(Default)]
+struct CancelRecorder {
+    cancelled: Mutex<Vec<u64>>,
+}
+
+impl CancelTarget for CancelRecorder {
+    fn cancel_generation(&self, target_id: u64) {
+        self.cancelled.lock().expect("cancel mutex").push(target_id);
+    }
+}
+
+/// A worker whose generation stays pending until cancelled.
+struct PendingOcrWorker {
+    cancel: Arc<CancelRecorder>,
+    _sender: Mutex<Option<tokio::sync::mpsc::Sender<WorkerEvent>>>,
+}
+
+#[async_trait]
+impl Worker for PendingOcrWorker {
+    async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+        Ok(vec![record()])
+    }
+
+    async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        *self._sender.lock().expect("sender") = Some(tx);
+        let target: Arc<dyn CancelTarget> = self.cancel.clone();
+        Ok(GenerateStream::new(42, Some(target), rx))
+    }
+
+    async fn ping(&self) -> Result<(), WorkerError> {
+        Err(WorkerError::Unavailable("no ping".to_owned()))
+    }
+
+    fn status(&self) -> WorkerStatus {
+        WorkerStatus::Up
+    }
+}
+
+#[tokio::test]
+async fn an_ocr_page_timeout_cancels_the_generation_stream() {
+    let cancel = Arc::new(CancelRecorder::default());
+    let worker = Arc::new(PendingOcrWorker {
+        cancel: Arc::clone(&cancel),
+        _sender: Mutex::new(None),
+    });
+    let mut config = test_config();
+    config.ocr_page_timeout = std::time::Duration::from_millis(60);
+    let response = post_json(
+        router(AppState::new(config, worker)),
+        "/v1/ocr",
+        &json!({"document": {"type": "image_url", "image_url": png_data_url()}}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        *cancel.cancelled.lock().expect("cancel mutex"),
+        vec![42],
+        "dropping the timed-out page future must cancel its engine stream"
+    );
 }

@@ -16,7 +16,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 
@@ -38,8 +38,10 @@ pub const MAX_CAPABILITY_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// file, so it is sized for one rather than for a JSON batch.
 pub const MAX_AUDIO_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Seconds a client is asked to wait after the engine shed the request.
-const SHED_RETRY_AFTER: &str = "1";
+/// Seconds a client is asked to wait after the engine shed the request or the
+/// shared GPU lock stayed busy. Matches the engine-availability hint every
+/// surface uses (not the old 1 s "retry immediately" hint).
+const SHED_RETRY_AFTER: &str = "30";
 
 /// The capability routes this host actually serves.
 pub fn capability_routes(state: &AppState) -> Router {
@@ -178,15 +180,9 @@ fn engine_response(response: EngineResponse) -> Response {
 /// A transport-level failure, in the OpenAI envelope the rest of the server uses.
 pub(crate) fn forward_failure_response(capability: Capability, err: WorkerError) -> Response {
     tracing::warn!(capability = %capability, error = %err, "capability forward failed");
-    let retry = matches!(err, WorkerError::Unavailable(_));
-    let mut response = ApiError::from(err).into_response();
-    if retry {
-        response.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_static(SHED_RETRY_AFTER),
-        );
-    }
-    response
+    // `ApiError::from` preserves a gpu-busy reason and attaches the
+    // engine-availability `Retry-After` hint for Unavailable/GpuBusy.
+    ApiError::from(err).into_response()
 }
 
 #[cfg(test)]
@@ -328,6 +324,7 @@ mod tests {
     /// so a chunked narration can be checked end to end.
     struct SpeechWorker {
         calls: std::sync::atomic::AtomicUsize,
+        batch_calls: std::sync::atomic::AtomicUsize,
         status: u16,
     }
 
@@ -335,6 +332,7 @@ mod tests {
         fn new(status: u16) -> Self {
             Self {
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                batch_calls: std::sync::atomic::AtomicUsize::new(0),
                 status,
             }
         }
@@ -386,6 +384,25 @@ mod tests {
                 content_type: Some("audio/wav".to_owned()),
                 body: Bytes::from(wav),
             })
+        }
+
+        async fn forward_batch(
+            &self,
+            capability: Capability,
+            requests: Vec<EngineRequest>,
+        ) -> Result<Vec<EngineResponse>, WorkerError> {
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut responses = Vec::with_capacity(requests.len());
+            for request in requests {
+                let response = self.forward(capability, request).await?;
+                let failed = response.status != 200;
+                responses.push(response);
+                if failed {
+                    break;
+                }
+            }
+            Ok(responses)
         }
     }
 
@@ -442,6 +459,11 @@ mod tests {
         assert!(
             calls > 1,
             "a long narration must be split, got {calls} call(s)"
+        );
+        assert_eq!(
+            worker.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "all pieces travel in one GPU batch (one lock acquisition)"
         );
         // One WAV around every chunk's PCM, not several WAVs concatenated.
         assert_eq!(len, 44 + calls * SILENCE_SAMPLES * 2);
@@ -569,6 +591,60 @@ mod tests {
             worker.calls.load(std::sync::atomic::Ordering::SeqCst),
             3,
             "a sentence is one piece"
+        );
+        assert_eq!(
+            worker.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the whole legacy narration is one GPU batch"
+        );
+    }
+
+    /// A speech worker whose only call never returns until dropped.
+    struct SlowSpeechWorker;
+
+    #[async_trait::async_trait]
+    impl Worker for SlowSpeechWorker {
+        async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+            Ok(Vec::new())
+        }
+        async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+            Err(WorkerError::Unavailable("not a chat worker".to_owned()))
+        }
+        fn capabilities(&self) -> &[Capability] {
+            &[Capability::Speech]
+        }
+        async fn ping(&self) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn status(&self) -> crate::worker::WorkerStatus {
+            crate::worker::WorkerStatus::Up
+        }
+        async fn forward_batch(
+            &self,
+            _capability: Capability,
+            _requests: Vec<EngineRequest>,
+        ) -> Result<Vec<EngineResponse>, WorkerError> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_speech_request_is_bounded_by_its_overall_deadline() {
+        let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
+        config.auth_enabled = false;
+        config.tts_request_timeout = std::time::Duration::from_millis(80);
+        let worker: Arc<dyn Worker> = Arc::new(SlowSpeechWorker);
+        let router = crate::http::router(AppState::new(config, worker));
+        let started = std::time::Instant::now();
+        // Past the engine cap, so the request is split into several pieces: one
+        // deadline bounds the whole request, not one per-piece wait.
+        let input = "The quick brown fox jumps over it. ".repeat(140);
+        let (status, _, _) = speech(router, &input).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the overall deadline fired promptly"
         );
     }
 

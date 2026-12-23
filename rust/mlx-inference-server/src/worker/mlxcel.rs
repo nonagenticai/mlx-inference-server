@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
@@ -1691,10 +1691,15 @@ impl Worker for MlxcelWorker {
         // TCP backpressure to the engine instead of growing this buffer without
         // limit.
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        // Dropping this sender (normal exit or abort of the task) tells a
+        // cancelled `GenerateStream` that the engine stream has actually
+        // stopped, so it can release the GPU guard only then.
+        let (done_tx, done_rx) = oneshot::channel();
         let cancel = Arc::clone(&self.cancel);
         let child_pid = Arc::clone(&self.child_pid);
         let status_code = response.status();
         let task = tokio::spawn(async move {
+            let _completion = done_tx;
             if !status_code.is_success() {
                 let error = response_error(response).await;
                 let _ = tx.send(WorkerEvent::Error(error)).await;
@@ -1710,7 +1715,9 @@ impl Worker for MlxcelWorker {
             lock(&self.cancel.in_flight).remove(&id);
         }
 
-        Ok(GenerateStream::new(id, Some(self.cancel_handle()), rx).with_idle_guard(in_flight))
+        Ok(GenerateStream::new(id, Some(self.cancel_handle()), rx)
+            .with_idle_guard(in_flight)
+            .with_completion(done_rx))
     }
 
     async fn ping(&self) -> Result<(), WorkerError> {

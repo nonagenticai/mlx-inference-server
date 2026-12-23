@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows
   and deadlines instead of polling every 25–250 ms; parked/running hosts no longer wake
   repeatedly while idle, and wake latency is unchanged.
 
+- `TTS_REQUEST_TIMEOUT_SECS` (150 s default) bounds one speech request end to end — GPU-lock
+  wait plus every chunk; `MLXCEL_SPEECH_TIMEOUT_SECS` remains the per-engine-call budget.
 - TTS engine/model switching is configuration: `TTS_PROVIDER`, `TTS_DEFAULT_VOICE`,
   `TTS_ACCEPTED_PROVIDERS`, `TTS_ENGINE_MAX_CHARS` and `MLXCEL_SPEECH_TIMEOUT_SECS`
   (defaults unchanged: provider `kokoro`, voice `af_heart`, 4096 chars, 120 s). The legacy
@@ -67,9 +69,23 @@ All notable changes to this project are documented here. The format follows
 - SIGTERM now drains in-flight responses for `SHUTDOWN_GRACE_SECS` (30 s default) before the
   engine is stopped, and waits `MLXCEL_STOP_TIMEOUT_SECS` (35 s default) for it to exit before
   SIGKILL. The previous path killed the engine, slept 300 ms and exited, cutting live streams.
+- Speech requests are planned as one GPU batch under one overall deadline
+  (`TTS_REQUEST_TIMEOUT_SECS`, 150 s default, under the 180 s caller budget): `/v1/audio/speech`
+  chunks and `/api/tts/synthesize` sentences share one shared-GPU-lock acquisition, one lock
+  wait, and one 504 timeout instead of paying them per piece. A timed-out speech request answers
+  504 `timeout` rather than continuing to synthesize after the caller gave up.
 
 ### Fixed
 
+- Dropping a `GenerateStream` (including a timed-out `/v1/ocr` page future) now cancels the
+  generation, and its GPU/idle guards stay held until the engine task has actually stopped —
+  the shared GPU lock is no longer released while the activated mlxcel stream could still be
+  decoding.
+- A busy shared GPU lock is now a distinct `WorkerError::GpuBusy` rendered on every route
+  (chat, completions, OCR, Anthropic, speech, image, embeddings, transcription) as 503 with
+  the gpu-busy reason and `Retry-After: 30`; chat-shaped routes no longer collapse it into
+  "No models loaded", and capability routes no longer answer `Retry-After: 1`. Other
+  engine-unavailable 503s keep their reason and share the 30 s hint.
 - The health monitor detects mlxcel 0.8.1's failed sleep-wake reload zombie. On a
   chat-capable host, after `/health` answers healthy it also reads `/props` (a snapshot
   route that does not wake a sleeping engine). `capabilities.generation: false` while

@@ -12,6 +12,11 @@
 //! cap: English runs near one phoneme per character, and the engine rejects the
 //! whole request when a chunk exceeds it.
 //!
+//! Every piece of one request is sent as one [`crate::worker::Worker::forward_batch`]
+//! call under one overall deadline (`TTS_REQUEST_TIMEOUT_SECS`). That gives the
+//! request one shared-GPU-lock acquisition and one lock wait instead of paying
+//! both per chunk, and stops synthesis when the caller's budget is spent.
+//!
 //! Two segmentations exist because the two callers differ:
 //!
 //! - [`Segmentation::EngineCap`] — the OpenAI route. The request goes to the
@@ -165,7 +170,11 @@ pub async fn transcriptions(
 /// target never exceeds it, and a sentence the `Pieces` splitter left longer
 /// than the cap is cut again — a host with a tighter engine cap cannot be
 /// handed a piece the engine refuses.
-fn plan_pieces(input: &str, segmentation: Segmentation, engine_cap: usize) -> Vec<String> {
+pub(crate) fn plan_pieces(
+    input: &str,
+    segmentation: Segmentation,
+    engine_cap: usize,
+) -> Vec<String> {
     let cap = engine_cap.max(1);
     let target = CHUNK_TARGET_CHARS.min(cap);
     match segmentation {
@@ -184,6 +193,206 @@ fn plan_pieces(input: &str, segmentation: Segmentation, engine_cap: usize) -> Ve
     }
 }
 
+/// One engine synthesis call in a planned speech request.
+pub(crate) struct PlannedPiece {
+    pub request: EngineRequest,
+    /// Trim model edge silence before joining (legacy narration pieces).
+    pub trim: bool,
+}
+
+/// One ordered item of the assembled clip.
+pub(crate) enum TimelineItem {
+    Speech {
+        piece: usize,
+        gap_before: Option<f64>,
+    },
+    Silence(f64),
+}
+
+/// The engine calls and output timeline for one speech request.
+///
+/// A request is planned in full before it reaches the worker so every piece
+/// travels in one `Worker::forward_batch` call: one shared GPU-lock acquisition
+/// and one request-level deadline (`TTS_REQUEST_TIMEOUT_SECS`) instead of a
+/// lock wait per piece.
+pub(crate) struct SpeechRequestPlan {
+    pub pieces: Vec<PlannedPiece>,
+    pub timeline: Vec<TimelineItem>,
+}
+
+fn speech_content_type(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Encode one engine request from the caller's template, replacing only `input`.
+pub(crate) fn speech_engine_request(
+    base: &Value,
+    input: &str,
+    content_type: Option<&str>,
+) -> Result<EngineRequest, Response> {
+    let mut request = base.clone();
+    request["input"] = Value::String(input.to_owned());
+    let encoded = serde_json::to_vec(&request).map_err(|err| {
+        ApiError::internal(format!("re-encoding the chunk failed: {err}")).into_response()
+    })?;
+    Ok(EngineRequest {
+        content_type: content_type.map(str::to_owned),
+        body: Bytes::from(encoded),
+    })
+}
+
+/// Plan a single input under `segmentation` (used by `/v1/audio/speech`).
+pub(crate) fn plan_single_speech(
+    base: &Value,
+    input: &str,
+    segmentation: Segmentation,
+    engine_cap: usize,
+    content_type: Option<&str>,
+) -> Result<SpeechRequestPlan, Response> {
+    let pieces = plan_pieces(input, segmentation, engine_cap);
+    if pieces.is_empty() {
+        return Err(ApiError::invalid_request("input produced no audio").into_response());
+    }
+    let gap = segmentation == Segmentation::Pieces;
+    let content_pacing = crate::audio::content_pacing_enabled();
+    let mut plan = SpeechRequestPlan {
+        pieces: Vec::with_capacity(pieces.len()),
+        timeline: Vec::with_capacity(pieces.len()),
+    };
+    for (index, piece) in pieces.iter().enumerate() {
+        let request = speech_engine_request(base, piece, content_type)?;
+        let gap_before = if gap && index > 0 {
+            crate::audio::trailing_punct(&pieces[index - 1])
+                .map(|trailing| crate::audio::piece_gap_seconds(Some(trailing), content_pacing))
+        } else {
+            None
+        };
+        plan.pieces.push(PlannedPiece { request, trim: gap });
+        plan.timeline.push(TimelineItem::Speech {
+            piece: index,
+            gap_before,
+        });
+    }
+    Ok(plan)
+}
+
+/// Run one planned speech request as one GPU batch under the overall request
+/// budget (`TTS_REQUEST_TIMEOUT_SECS`), then assemble the returned audio.
+///
+/// The deadline covers the shared GPU-lock wait and every piece together, so a
+/// request can neither multiply its lock wait across chunks nor keep
+/// synthesizing after the caller has given up.
+// The error variant is an already-built HTTP response: same convention as
+// `synthesize`/`call`.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn render_speech_plan(
+    app: &AppState,
+    plan: SpeechRequestPlan,
+) -> Result<SpeechAudio, Response> {
+    if plan.pieces.is_empty() {
+        return Err(ApiError::invalid_request("input produced no audio").into_response());
+    }
+    let requests: Vec<EngineRequest> = plan
+        .pieces
+        .iter()
+        .map(|piece| piece.request.clone())
+        .collect();
+    let timeout = app.config.tts_request_timeout;
+    let responses = tokio::time::timeout(
+        timeout,
+        app.worker.forward_batch(Capability::Speech, requests),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::gateway_timeout(format!(
+            "the speech request did not finish within {:?} (TTS_REQUEST_TIMEOUT_SECS)",
+            timeout
+        ))
+        .with_code("timeout")
+        .into_response()
+    })?
+    .map_err(|err| super::capabilities::forward_failure_response(Capability::Speech, err))?;
+
+    // A failed piece fails the request: half a narration is worse than an error
+    // the caller can retry. `forward_batch` stops at the first non-200 answer,
+    // so that answer is the last response we received.
+    if let Some(failed) = responses.iter().find(|response| response.status != 200) {
+        return Err(passthrough(failed.clone()));
+    }
+    if responses.len() != plan.pieces.len() {
+        return Err(ApiError::internal(
+            "the speech worker returned fewer responses than planned pieces",
+        )
+        .into_response());
+    }
+
+    let mut parsed: Vec<(WavFormat, Vec<u8>)> = Vec::with_capacity(responses.len());
+    let mut format: Option<WavFormat> = None;
+    for (index, response) in responses.iter().enumerate() {
+        let parsed_wav =
+            parse_wav(&response.body).map_err(|err| ApiError::internal(err).into_response())?;
+        let piece_format = parsed_wav.format.clone();
+        match &format {
+            None => format = Some(piece_format.clone()),
+            Some(existing) if *existing != piece_format => {
+                return Err(ApiError::internal(
+                    "the engine answered chunks in different audio formats",
+                )
+                .into_response());
+            }
+            Some(_) => {}
+        }
+        let data = if plan.pieces[index].trim {
+            // The narration contract trims kokoro's model padding off every piece
+            // and pays for it in the gap (see `TRIM_GAP_COMPENSATION_SECONDS`).
+            crate::audio::trim_edge_silence(
+                parsed_wav.data,
+                piece_format.channels,
+                piece_format.sample_rate,
+                piece_format.bits_per_sample,
+            )
+        } else {
+            parsed_wav.data.to_vec()
+        };
+        parsed.push((piece_format, data));
+    }
+    let Some(format) = format else {
+        return Err(ApiError::invalid_request("input produced no audio").into_response());
+    };
+
+    let mut pcm = Vec::new();
+    let mut speech_seconds = 0.0f64;
+    let mut pause_seconds = 0.0f64;
+    for item in &plan.timeline {
+        match item {
+            TimelineItem::Silence(seconds) => {
+                pause_seconds += *seconds;
+                push_silence(&mut pcm, &format, *seconds);
+            }
+            TimelineItem::Speech { piece, gap_before } => {
+                if let Some(seconds) = gap_before {
+                    pause_seconds += *seconds;
+                    push_silence(&mut pcm, &format, *seconds);
+                }
+                let (piece_format, data) = &parsed[*piece];
+                speech_seconds += piece_format.duration_secs(data.len());
+                pcm.extend_from_slice(data);
+            }
+        }
+    }
+    let duration_sec = format.duration_secs(pcm.len());
+    Ok(SpeechAudio {
+        wav: build_wav(format.clone(), &pcm),
+        sample_rate: format.sample_rate,
+        duration_sec,
+        speech_seconds,
+        pause_seconds,
+    })
+}
+
 /// Synthesize `input`, using `base` as the engine request template.
 ///
 /// `base` carries every field the caller set (voice, speed, model, and anything
@@ -199,93 +408,15 @@ pub async fn synthesize(
     input: &str,
     segmentation: Segmentation,
 ) -> Result<SpeechAudio, Response> {
-    let pieces = plan_pieces(input, segmentation, app.config.tts_engine_max_chars);
-    if pieces.is_empty() {
-        return Err(ApiError::invalid_request("input produced no audio").into_response());
-    }
-
-    let gap = segmentation == Segmentation::Pieces;
-    let content_pacing = crate::audio::content_pacing_enabled();
-    let mut pcm = Vec::new();
-    let mut format: Option<WavFormat> = None;
-    let mut speech_seconds = 0.0f64;
-    let mut pauses: Vec<f64> = Vec::new();
-    for (index, piece) in pieces.iter().enumerate() {
-        let mut request = base.clone();
-        request["input"] = Value::String(piece.clone());
-        let encoded = match serde_json::to_vec(&request) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Err(
-                    ApiError::internal(format!("re-encoding the chunk failed: {err}"))
-                        .into_response(),
-                );
-            }
-        };
-        let response = match call(
-            app,
-            Capability::Speech,
-            headers.get(header::CONTENT_TYPE),
-            Bytes::from(encoded),
-        )
-        .await
-        {
-            Ok(response) if response.status == 200 => response,
-            // A failed piece fails the request: half a narration is worse than
-            // an error the caller can retry.
-            Ok(response) => return Err(passthrough(response)),
-            Err(response) => return Err(response),
-        };
-        let parsed =
-            parse_wav(&response.body).map_err(|err| ApiError::internal(err).into_response())?;
-        match &format {
-            None => format = Some(parsed.format.clone()),
-            Some(existing) if *existing != parsed.format => {
-                return Err(ApiError::internal(
-                    "the engine answered chunks in different audio formats",
-                )
-                .into_response());
-            }
-            Some(_) => {}
-        }
-        let trimmed;
-        let data = if gap {
-            // The narration contract trims kokoro's model padding off every piece
-            // and pays for it in the gap (see `TRIM_GAP_COMPENSATION_SECONDS`).
-            trimmed = crate::audio::trim_edge_silence(
-                parsed.data,
-                parsed.format.channels,
-                parsed.format.sample_rate,
-                parsed.format.bits_per_sample,
-            );
-            trimmed.as_slice()
-        } else {
-            parsed.data
-        };
-        if gap
-            && index > 0
-            && let Some(trailing) = crate::audio::trailing_punct(&pieces[index - 1])
-        {
-            let seconds = crate::audio::piece_gap_seconds(Some(trailing), content_pacing);
-            push_silence(&mut pcm, &parsed.format, seconds);
-            pauses.push(seconds);
-        }
-        let piece_seconds = parsed.format.duration_secs(data.len());
-        speech_seconds += piece_seconds;
-        pcm.extend_from_slice(data);
-    }
-
-    let Some(format) = format else {
-        return Err(ApiError::invalid_request("input produced no audio").into_response());
-    };
-    let duration_sec = format.duration_secs(pcm.len());
-    Ok(SpeechAudio {
-        wav: build_wav(format.clone(), &pcm),
-        sample_rate: format.sample_rate,
-        duration_sec,
-        speech_seconds,
-        pause_seconds: pauses.iter().sum(),
-    })
+    let content_type = speech_content_type(headers);
+    let plan = plan_single_speech(
+        base,
+        input,
+        segmentation,
+        app.config.tts_engine_max_chars,
+        content_type.as_deref(),
+    )?;
+    render_speech_plan(app, plan).await
 }
 
 /// The checkpoint this host serves, for the engine's required `model` field.
