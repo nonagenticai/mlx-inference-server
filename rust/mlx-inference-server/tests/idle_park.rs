@@ -580,11 +580,10 @@ async fn a_failed_wake_is_retried_and_recovers() {
     engine.wait_parked(first_pid).await;
 
     engine.set_health("fail");
-    let error = engine
-        .worker
-        .generate(generate_request())
-        .await
-        .expect_err("failed wake surfaces an error");
+    let error = match engine.worker.generate(generate_request()).await {
+        Ok(_) => panic!("a failed wake must not return a stream"),
+        Err(error) => error,
+    };
     assert!(matches!(error, WorkerError::Unavailable(_)));
 
     // The engine recovers; the supervisor's own retry brings it back up, and a
