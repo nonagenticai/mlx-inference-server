@@ -81,6 +81,10 @@ pub async fn health(State(app): State<AppState>) -> Json<HealthResponse> {
 }
 
 /// `GET /health/ready` — 200 when the worker connection is up, else 503.
+///
+/// A parked or waking worker stays `Up`: the child is intentionally stopped or
+/// reloading and the next request wakes it, so readiness must not drain callers
+/// while a wake is in progress.
 pub async fn ready(State(app): State<AppState>) -> Response {
     if app.worker.status().is_up() {
         (StatusCode::OK, Json(serde_json::json!({"ready": true}))).into_response()

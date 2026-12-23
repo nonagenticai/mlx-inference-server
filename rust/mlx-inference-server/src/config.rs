@@ -378,6 +378,26 @@ impl Config {
             None => None,
         };
         let mlxcel_idle_park = parse_seconds(env, "MLXCEL_IDLE_PARK_SECS", Duration::ZERO)?;
+        let mlxcel_spawn = parse_bool(env, "MLXCEL_SPAWN")?.unwrap_or(true);
+        // Knobs that belong to another role are silent no-ops otherwise.
+        // Refuse the misconfiguration at startup, like an image capability
+        // without a checkpoint, instead of pretending the knob works.
+        if !mlxcel_spawn && !mlxcel_idle_park.is_zero() {
+            return Err(ConfigError::InapplicableSetting {
+                key: "MLXCEL_IDLE_PARK_SECS",
+                reason: "idle park only manages children this process spawns; it has no effect with MLXCEL_SPAWN=false",
+            });
+        }
+        let image_only = !mlxcel_capabilities.is_empty()
+            && mlxcel_capabilities
+                .iter()
+                .all(|capability| *capability == Capability::Image);
+        if image_only && mlxcel_sleep_idle_secs.is_some() {
+            return Err(ConfigError::InapplicableSetting {
+                key: "MLXCEL_SLEEP_IDLE_SECS",
+                reason: "the engine's --sleep-idle-seconds slumbers the chat/vision batch worker, and an image-only host has none",
+            });
+        }
         let tts_provider = raw_non_empty(env, "TTS_PROVIDER")
             .map(|raw| raw.trim().to_owned())
             .unwrap_or_else(|| DEFAULT_TTS_PROVIDER.to_owned());
@@ -461,7 +481,7 @@ impl Config {
             mlxcel_port,
             mlxcel_api_key: raw_non_empty(env, "MLXCEL_API_KEY").map(|raw| raw.trim().to_owned()),
             mlxcel_ready_timeout,
-            mlxcel_spawn: parse_bool(env, "MLXCEL_SPAWN")?.unwrap_or(true),
+            mlxcel_spawn,
             mlxcel_health_interval,
             mlxcel_health_failures,
             shutdown_grace,
@@ -515,6 +535,12 @@ pub enum ConfigError {
         value: String,
     },
     InvalidCapability(String),
+    /// A knob set for a role where it has no effect (e.g. idle park while
+    /// connecting to an externally managed engine).
+    InapplicableSetting {
+        key: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -552,6 +578,7 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid MLXCEL_CAPABILITIES entry {value:?}: expected one of chat, embedding, rerank"
             ),
+            Self::InapplicableSetting { key, reason } => write!(f, "invalid {key}: {reason}"),
         }
     }
 }
@@ -1049,6 +1076,47 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn idle_knobs_rejected_where_they_have_no_effect() {
+        assert_eq!(
+            Config::from_env(&env(&[
+                ("MLXCEL_SPAWN", "false"),
+                ("MLXCEL_IDLE_PARK_SECS", "600"),
+            ]))
+            .unwrap_err(),
+            ConfigError::InapplicableSetting {
+                key: "MLXCEL_IDLE_PARK_SECS",
+                reason: "idle park only manages children this process spawns; it has no effect with MLXCEL_SPAWN=false",
+            }
+        );
+        // An unset or zero park is not a misconfiguration for an external engine.
+        Config::from_env(&env(&[
+            ("MLXCEL_SPAWN", "false"),
+            ("MLXCEL_IDLE_PARK_SECS", "0"),
+        ]))
+        .expect("disabled park is valid with spawn=false");
+
+        assert_eq!(
+            Config::from_env(&env(&[
+                ("MLXCEL_CAPABILITIES", "image"),
+                ("MLXCEL_IMAGE_MODEL", "/models/moss"),
+                ("MLXCEL_SLEEP_IDLE_SECS", "300"),
+            ]))
+            .unwrap_err(),
+            ConfigError::InapplicableSetting {
+                key: "MLXCEL_SLEEP_IDLE_SECS",
+                reason: "the engine's --sleep-idle-seconds slumbers the chat/vision batch worker, and an image-only host has none",
+            }
+        );
+        // A host that also serves chat still has a batch worker to sleep.
+        Config::from_env(&env(&[
+            ("MLXCEL_CAPABILITIES", "chat,image"),
+            ("MLXCEL_IMAGE_MODEL", "/models/moss"),
+            ("MLXCEL_SLEEP_IDLE_SECS", "300"),
+        ]))
+        .expect("chat+image host keeps sleep-idle");
     }
 
     #[test]

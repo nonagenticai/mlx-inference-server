@@ -160,7 +160,7 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_PORT` | `8996` | Engine loopback port |
 | `MLXCEL_API_KEY` | `mlx-inference-local` | Bearer the engine requires on loopback |
 | `MLXCEL_READY_TIMEOUT_SECS` | `300` | Bound on a cold model load |
-| `MLXCEL_SPAWN` | `true` | `false` connects to an externally managed engine |
+| `MLXCEL_SPAWN` | `true` | `false` connects to an externally managed engine (no supervisor, so `MLXCEL_IDLE_PARK_SECS` is rejected) |
 | `MLXCEL_HEALTH_INTERVAL_SECS` | `15` | Gap between engine `/health` probes; `0` disables monitoring |
 | `MLXCEL_HEALTH_FAILURES` | `3` | Consecutive failed probes before the engine is declared down |
 | `SHUTDOWN_GRACE_SECS` | `30` | In-flight responses may finish this long after SIGTERM |
@@ -168,8 +168,8 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_WATCHDOG_KILL_SECS` | `10` | A watchdog restart waits this long after SIGTERM, then SIGKILLs |
 | `MLXCEL_GENERATE_TIMEOUT_SECS` | `60` | Budget on time-to-headers for a chat generation (the stream itself is not cut) |
 | `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
-| `MLXCEL_SLEEP_IDLE_SECS` | — | When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+) |
-| `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | Front-side idle park for spawned children: stop the engine after N idle seconds and respawn on the next `generate`/`forward`; `/health` and `/health/ready` stay green while parked |
+| `MLXCEL_SLEEP_IDLE_SECS` | — | **Spawned chat/vision hosts only.** When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+). Rejected at startup on an image-only host, which has no batch worker to sleep |
+| `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | **Spawned children only (`MLXCEL_SPAWN=true`).** Front-side idle park: stop the engine after N idle seconds with no in-flight request and respawn on the next `generate`/`forward`. Rejected at startup with `MLXCEL_SPAWN=false`. `/v1/models`, `/health` and `/health/ready` stay green through `Parking`, `Parked` and `Waking`; `/v1/messages/count_tokens` during a park answers 503 `overloaded_error` and does not wake the child |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
 | `TTS_PROVIDER` | `kokoro` | Speech provider name reported by `/api/tts/synthesize` and matched against `provider` |
@@ -177,7 +177,7 @@ Everything is environment. The launcher sets the first block for local use.
 | `TTS_ACCEPTED_PROVIDERS` | served provider only | Extra provider names callers may send, e.g. `kokoro` while serving `qwen3-tts` |
 | `TTS_ENGINE_MAX_CHARS` | `4096` | Per-call character ceiling the speech engine accepts; longer requests are chunked |
 | `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
-| `GPU_LOCK_FILE` | unset | Shared advisory lock file. When set, every generation and forwarded capability request holds an exclusive `flock` on it for the GPU work, serializing co-resident MLX services that name the same file. Unset disables. |
+| `GPU_LOCK_FILE` | unset | Shared advisory lock file. When set, every generation and forwarded capability request holds an exclusive `flock` on it for the GPU work, serializing co-resident MLX services that name the same file. A request waiting on the lock still counts as in flight, so an idle park cannot stop the engine while it queues. Unset disables. |
 | `GPU_LOCK_WAIT_SECS` | `300` | Bounded wait for `GPU_LOCK_FILE` before the request fails with 503; `0` tries once |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
 | `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |

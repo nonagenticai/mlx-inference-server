@@ -269,11 +269,12 @@ impl MlxcelConfig {
 
 /// Front-side idle lifecycle of a spawned child.
 ///
-/// While `Parked` the worker stays serviceable: `status()` remains `Up`,
-/// `/health` keeps answering with the configured model id and the supervisor
-/// waits for a wake instead of respawning. A request transitions
-/// `Parked -> Waking` and the supervisor reloads the child before the request
-/// is forwarded.
+/// While `Parking`, `Parked` or `Waking` the worker stays serviceable:
+/// `status()` remains `Up` (so `/health/ready` does not drain callers during a
+/// wake), `models()` answers with the configured model id and the supervisor
+/// owns the child's lifecycle instead of the health monitor. A request
+/// transitions `Parked -> Waking` and the supervisor reloads the child before
+/// the request is forwarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Normal operation; the child is supervised as before.
@@ -753,7 +754,12 @@ impl MlxcelWorker {
                     continue;
                 }
                 port_conflicts = 0;
-                worker.set_status(WorkerStatus::Connecting);
+                // Initial start and crash restarts report `Connecting`; a wake
+                // from idle park was already `Up` and stays serviceable while
+                // the child reloads, so probes do not drain callers mid-wake.
+                if worker.idle.phase() != Phase::Waking {
+                    worker.set_status(WorkerStatus::Connecting);
+                }
                 let mut child = match worker.spawn_child() {
                     Ok(child) => child,
                     Err(err) => {
@@ -1287,10 +1293,12 @@ impl Worker for MlxcelWorker {
     }
 
     async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
-        // While parked the child is stopped on purpose; report the configured
-        // model id so `/health` stays healthy and callers keep sending traffic
-        // that wakes the worker.
-        if matches!(self.idle.phase(), Phase::Parking | Phase::Parked) {
+        // Outside `Running` the child is stopped, stopping, or still loading.
+        // Report the configured model id so `/v1/models` and `/health` stay
+        // green (a live GET during `Waking` would hit a child that is not
+        // listening yet) and callers keep sending traffic that wakes the
+        // worker.
+        if self.idle.phase() != Phase::Running {
             return Ok(vec![self.model_record(None)]);
         }
         if !self.status().is_up() {
@@ -1415,6 +1423,10 @@ impl Worker for MlxcelWorker {
 
     fn status(&self) -> WorkerStatus {
         lock(&self.status).clone()
+    }
+
+    fn in_flight_guard(&self) -> Option<Box<dyn Send + Sync>> {
+        Some(Box::new(self.idle.enter()))
     }
 }
 
