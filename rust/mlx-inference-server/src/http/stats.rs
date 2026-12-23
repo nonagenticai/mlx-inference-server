@@ -20,12 +20,15 @@ use serde::Serialize;
 
 use crate::metrics::{METRICS_CONTENT_TYPE, Metrics};
 use crate::stats::{Stats, UsageRecord};
+use crate::worker::{Worker, WorkerSnapshot};
 
 #[derive(Clone)]
 struct StatsState {
     stats: Arc<Stats>,
     metrics: Arc<Metrics>,
     default_model: Option<String>,
+    /// Live worker for `/metrics` idle gauges; `None` renders defaults.
+    worker: Option<Arc<dyn Worker>>,
 }
 
 /// `GET /v1/stats` body: the ring, oldest first, plus the default model id
@@ -52,6 +55,7 @@ pub fn stats_routes(
         stats,
         metrics,
         default_model,
+        worker: None,
     };
 
     Router::new()
@@ -65,11 +69,12 @@ pub fn stats_routes(
 /// the JWT middleware only: it carries no API-key dependency, while
 /// `/v1/stats` does. Two constructors keep that difference at the call site
 /// instead of hiding it behind a path check.
-pub fn metrics_only_routes(metrics: Arc<Metrics>) -> Router {
+pub fn metrics_only_routes(metrics: Arc<Metrics>, worker: Option<Arc<dyn Worker>>) -> Router {
     let state = StatsState {
         stats: Arc::new(Stats::new()),
         metrics,
         default_model: None,
+        worker,
     };
 
     Router::new()
@@ -85,7 +90,12 @@ async fn stats_endpoint(State(state): State<StatsState>) -> Json<StatsResponse> 
 }
 
 async fn metrics_endpoint(State(state): State<StatsState>) -> Response {
-    let mut response = state.metrics.render().into_response();
+    let snapshot = state
+        .worker
+        .as_ref()
+        .map(|worker| worker.snapshot())
+        .unwrap_or_else(WorkerSnapshot::default);
+    let mut response = state.metrics.render_with(&snapshot).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(METRICS_CONTENT_TYPE),

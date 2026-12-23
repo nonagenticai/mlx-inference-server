@@ -71,18 +71,27 @@ fn main() {
         let path = request_line.split_whitespace().nth(1).unwrap_or("/");
         let (status, content_type, body) = match path {
             "/health" => {
-                let ok = if health_ok_mode {
+                let (ok, sleeping) = if health_ok_mode {
                     match &health_file {
-                        Some(path) => std::fs::read_to_string(path)
-                            .map(|body| body.trim() != "fail")
-                            .unwrap_or(true),
-                        None => true,
+                        Some(path) => match std::fs::read_to_string(path) {
+                            Ok(control) => {
+                                let control = control.trim();
+                                (control != "fail", control == "sleeping")
+                            }
+                            Err(_) => (true, false),
+                        },
+                        None => (true, false),
                     }
                 } else {
-                    served.fetch_add(1, Ordering::SeqCst) < HEALTH_OK
+                    (served.fetch_add(1, Ordering::SeqCst) < HEALTH_OK, false)
                 };
                 if ok {
-                    ("200 OK", "application/json", r#"{"status":"ok"}"#.to_owned())
+                    let body = if sleeping {
+                        r#"{"status":"ok","is_sleeping":true}"#.to_owned()
+                    } else {
+                        r#"{"status":"ok"}"#.to_owned()
+                    };
+                    ("200 OK", "application/json", body)
                 } else {
                     (
                         "500 Internal Server Error",

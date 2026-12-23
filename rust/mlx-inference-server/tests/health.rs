@@ -152,6 +152,9 @@ async fn health_is_public_without_an_authorization_header() {
         health::SYSTEM_FINGERPRINT,
         "fingerprint matches openai_api.py"
     );
+    assert_eq!(body["worker_state"], "running");
+    assert_eq!(body["parked"], false);
+    assert_eq!(body["is_sleeping"], false);
 }
 
 #[tokio::test]

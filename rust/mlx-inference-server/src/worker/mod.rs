@@ -25,6 +25,60 @@ use crate::capability::Capability;
 use crate::error::ApiError;
 use crate::gpu_lock::{GpuLock, GpuLockGuard};
 
+/// Idle-park lifecycle state of a worker that can stop and respawn its engine.
+///
+/// A worker without idle parking is always [`WorkerState::Running`]. Every
+/// state is serviceable: `/health/ready` stays 200 and the next `generate` or
+/// `forward` wakes a parked worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerState {
+    /// Normal operation; the child is supervised as before.
+    #[default]
+    Running,
+    /// A park was requested; the child is stopping.
+    Parking,
+    /// The child is stopped; the worker waits for a wake.
+    Parked,
+    /// A request woke the worker; the child is spawning or loading.
+    Waking,
+}
+
+impl WorkerState {
+    /// The snake_case name `/health` reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Parking => "parking",
+            Self::Parked => "parked",
+            Self::Waking => "waking",
+        }
+    }
+
+    /// True only while the child is stopped and waiting for a wake.
+    pub fn is_parked(self) -> bool {
+        matches!(self, Self::Parked)
+    }
+}
+
+/// Point-in-time worker observability for `/health` and `/metrics`.
+///
+/// Counters and durations cover front-side idle parking; `sleeping` is the
+/// engine's own cached `is_sleeping` report (from `--sleep-idle-seconds`),
+/// refreshed by the health monitor's probes and never by an extra request.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorkerSnapshot {
+    pub state: WorkerState,
+    /// Completed park cycles (child stopped and held).
+    pub parks_total: u64,
+    /// Wake attempts started from `Parked`.
+    pub wakes_total: u64,
+    /// Duration of the last completed wake, in seconds.
+    pub last_wake_seconds: Option<f64>,
+    /// The engine's last reported `is_sleeping` (chat batch worker sleeping).
+    pub sleeping: bool,
+}
+
 /// The field a delta token belongs to.
 ///
 /// `reasoning_content` carries the model's thinking stream; `content` carries
@@ -371,6 +425,11 @@ pub trait Worker: Send + Sync {
     }
     async fn ping(&self) -> Result<(), WorkerError>;
     fn status(&self) -> WorkerStatus;
+    /// Idle lifecycle state and counters for observability. Workers without an
+    /// idle lifecycle report the default (`Running`, zero counters).
+    fn snapshot(&self) -> WorkerSnapshot {
+        WorkerSnapshot::default()
+    }
     /// Hold this worker's in-flight accounting until the returned guard drops.
     ///
     /// A worker with an idle lifecycle (front-side idle park) returns a guard
@@ -451,6 +510,10 @@ impl Worker for GpuLockedWorker {
 
     fn status(&self) -> WorkerStatus {
         self.inner.status()
+    }
+
+    fn snapshot(&self) -> WorkerSnapshot {
+        self.inner.snapshot()
     }
 }
 

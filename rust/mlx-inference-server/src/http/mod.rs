@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
     let stats = state.stats.clone();
     let metrics = state.metrics.clone();
     let default_model = state.default_model();
+    let worker = state.worker.clone();
 
     // Every group is resolved to `Router<()>` on its own, then merged.
     //
@@ -214,7 +215,7 @@ pub fn router(state: AppState) -> Router {
         .merge(capabilities::capability_routes(&state))
         .merge(stats_routes)
         // `/metrics` is guarded by the JWT middleware only.
-        .merge(stats::metrics_only_routes(metrics))
+        .merge(stats::metrics_only_routes(metrics, Some(worker)))
         .merge(ui::ui_routes(state.config.static_dir.clone()))
         .layer(cors)
         .layer(jwt_layer(jwt))

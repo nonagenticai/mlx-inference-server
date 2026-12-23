@@ -41,6 +41,15 @@ pub struct HealthResponse {
     pub capabilities: BTreeMap<&'static str, &'static str>,
     pub timestamp: String,
     pub system_fingerprint: &'static str,
+    /// Idle-park lifecycle state: `running`, `parking`, `parked` or `waking`.
+    /// Every state stays serviceable: `/health/ready` is 200 and the next
+    /// `generate`/`forward` wakes a parked worker.
+    pub worker_state: &'static str,
+    /// True only while the engine child is stopped and held for a wake.
+    pub parked: bool,
+    /// The engine's last reported `is_sleeping` (chat batch worker sleeping
+    /// after `--sleep-idle-seconds`), cached from the health monitor's probes.
+    pub is_sleeping: bool,
 }
 
 /// `GET /health` — 200 while models are loaded, `unhealthy` JSON otherwise.
@@ -63,6 +72,7 @@ pub async fn health(State(app): State<AppState>) -> Json<HealthResponse> {
     // up and this host has something to ask it", not "a chat model is loaded".
     let serves_non_chat = capabilities.iter().any(|cap| *cap != Capability::Chat);
     let ready = !models.is_empty() || (engine_up && serves_non_chat);
+    let snapshot = app.worker.snapshot();
 
     Json(HealthResponse {
         status: if ready { "healthy" } else { "unhealthy" },
@@ -77,6 +87,9 @@ pub async fn health(State(app): State<AppState>) -> Json<HealthResponse> {
             .collect(),
         timestamp: timestamp_now(),
         system_fingerprint: SYSTEM_FINGERPRINT,
+        worker_state: snapshot.state.as_str(),
+        parked: snapshot.state.is_parked(),
+        is_sleeping: snapshot.sleeping,
     })
 }
 
