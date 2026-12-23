@@ -23,7 +23,7 @@ use crate::worker::{DeltaField, GenerateParams, GenerateRequest, StopSequence, W
 
 use super::AppState;
 use super::health::SYSTEM_FINGERPRINT;
-use super::models::{Catalog, worker_unavailable};
+use super::models::{Catalog, worker_request_unavailable, worker_unavailable};
 use super::stream::chat_sse;
 use super::{new_hex_id, now_unix};
 
@@ -112,7 +112,7 @@ async fn chat_completion(app: AppState, body: &[u8]) -> Result<Response, ApiErro
             params: request.generate_params(),
         })
         .await
-        .map_err(worker_unavailable)?;
+        .map_err(worker_request_unavailable)?;
 
     let id = new_hex_id("chatcmpl-", 24);
     let created = now_unix();
@@ -371,7 +371,7 @@ async fn run_completion(
             params,
         })
         .await
-        .map_err(worker_unavailable)?;
+        .map_err(worker_request_unavailable)?;
 
     let mut stream = stream;
     let mut text = String::new();

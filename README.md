@@ -121,8 +121,11 @@ The TTS engine is configuration, not code: `TTS_PROVIDER` names what the speech 
 and validate by, `TTS_DEFAULT_VOICE` is used when a caller names none, `TTS_ACCEPTED_PROVIDERS`
 lists legacy provider aliases callers may still send, `TTS_ENGINE_MAX_CHARS` sets the per-call
 character ceiling the engine accepts, and `MLXCEL_SPAWN=false` + `MLXCEL_PORT` point the server
-at an externally managed engine (e.g. the mlx-audio Qwen3-TTS sidecar on mini1). Checkpoint
-sizes and the swap recipe live in [`docs/model-matrix.md`](docs/model-matrix.md).
+at an externally managed engine (e.g. the mlx-audio Qwen3-TTS sidecar on mini1). All pieces of
+one speech request travel in one GPU-lock acquisition under one overall deadline
+(`TTS_REQUEST_TIMEOUT_SECS`, 150 s by default), so a chunked narration cannot multiply the
+lock wait or outlive the caller's budget. Checkpoint sizes and the swap recipe live in
+[`docs/model-matrix.md`](docs/model-matrix.md).
 
 `/v1/*` and `/metrics` require authentication unless `AUTH_ENABLED=false`.
 
@@ -174,7 +177,7 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_IMAGE_MODEL` | — | Image checkpoint; required when `image` is named |
 | `MLXCEL_CAPABILITIES` | chat + every configured side checkpoint | Which routes exist, e.g. `chat,embedding,rerank` |
 | `MLXCEL_IMAGE_TIMEOUT_SECS` | `600` | Per-request budget for a forwarded image generation |
-| `MLXCEL_SPEECH_TIMEOUT_SECS` | `120` | Per-request budget for a forwarded speech synthesis call |
+| `MLXCEL_SPEECH_TIMEOUT_SECS` | `120` | Per-engine-call budget for one forwarded speech synthesis chunk; the whole request is bounded by `TTS_REQUEST_TIMEOUT_SECS` |
 | `MLXCEL_PORT` | `8996` | Engine loopback port |
 | `MLXCEL_API_KEY` | `mlx-inference-local` | Bearer the engine requires on loopback |
 | `MLXCEL_READY_TIMEOUT_SECS` | `300` | Bound on a cold model load |
@@ -194,9 +197,10 @@ Everything is environment. The launcher sets the first block for local use.
 | `TTS_DEFAULT_VOICE` | `af_heart` | Voice used by `/api/tts/synthesize` and `/v1/audio/speech` when the request omits one |
 | `TTS_ACCEPTED_PROVIDERS` | served provider only | Extra provider names callers may send, e.g. `kokoro` while serving `qwen3-tts` |
 | `TTS_ENGINE_MAX_CHARS` | `4096` | Per-call character ceiling the speech engine accepts; longer requests are chunked |
+| `TTS_REQUEST_TIMEOUT_SECS` | `150` | Overall budget for one speech request: the shared GPU-lock wait plus every synthesized piece. Kept under the 180 s caller deadline so the gateway answers 504 instead of outliving its caller. Must be > 0 |
 | `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
-| `GPU_LOCK_FILE` | unset | Shared advisory lock file. When set, every generation and forwarded capability request holds an exclusive `flock` on it for the GPU work, serializing co-resident MLX services that name the same file. A request waiting on the lock still counts as in flight, so an idle park cannot stop the engine while it queues. Unset disables. |
-| `GPU_LOCK_WAIT_SECS` | `300` | Bounded wait for `GPU_LOCK_FILE` before the request fails with 503; `0` tries once |
+| `GPU_LOCK_FILE` | unset | Shared advisory lock file. When set, every generation and forwarded capability request holds an exclusive `flock` on it for the GPU work, serializing co-resident MLX services that name the same file. A multi-piece speech request holds one acquisition for all its pieces. A request waiting on the lock still counts as in flight, so an idle park cannot stop the engine while it queues. Unset disables. |
+| `GPU_LOCK_WAIT_SECS` | `300` | Bounded wait for `GPU_LOCK_FILE` before the request fails with 503 and `Retry-After: 30` naming the gpu-busy reason; `0` tries once. For speech the overall `TTS_REQUEST_TIMEOUT_SECS` deadline bounds the wait too |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
 | `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |
 | `OCR_MAX_PAGES` | `500` | Pages one `/v1/ocr` request may OCR (matches `STRATA_INGEST_MAX_PDF_PAGES`) |

@@ -14,8 +14,11 @@
 //! the failure is logged.
 //!
 //! `GPU_LOCK_WAIT_SECS` bounds the wait (default 300 s, `0` means try once and
-//! reject immediately). A timed-out wait becomes `WorkerError::Unavailable`,
-//! which the HTTP layer renders as the existing 503 with `Retry-After`.
+//! reject immediately). A timed-out wait becomes `WorkerError::GpuBusy`, which
+//! every HTTP surface renders as a 503 that keeps the gpu-busy reason and
+//! carries `Retry-After: 30` (a timed-out speech request returns a 504 for the
+//! overall `TTS_REQUEST_TIMEOUT_SECS` budget instead). A cancelled/timed-out
+//! generation stream holds its guard until its background task has stopped.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};

@@ -140,12 +140,40 @@ async fn fetch_records(app: &AppState) -> Result<Vec<ModelRecord>, ApiError> {
 }
 
 /// Map `WorkerError` onto the envelope the reference uses while the registry
-/// is not ready.
+/// is not ready. A gpu-busy lock timeout is not "no models loaded": it keeps
+/// its reason and carries a `Retry-After` hint.
 pub(crate) fn worker_unavailable(err: WorkerError) -> ApiError {
     match err {
         WorkerError::Unavailable(reason) => {
             tracing::debug!(reason = %reason, "worker is not ready");
             ApiError::service_unavailable("No models loaded")
+                .with_retry_after_secs(crate::error::UNAVAILABLE_RETRY_AFTER_SECS)
+        }
+        WorkerError::GpuBusy(message) => {
+            tracing::warn!(reason = %message, "worker GPU lock is busy");
+            ApiError::service_unavailable(format!("Engine unavailable: {message}"))
+                .with_retry_after_secs(crate::error::UNAVAILABLE_RETRY_AFTER_SECS)
+        }
+        WorkerError::Protocol(message) => {
+            ApiError::internal(format!("Worker protocol error: {message}"))
+        }
+    }
+}
+
+/// Map a `WorkerError` from a request path (generation or capability forward)
+/// onto a 503 that preserves the unavailable reason and carries a
+/// `Retry-After` hint, matching the capability forward routes.
+pub(crate) fn worker_request_unavailable(err: WorkerError) -> ApiError {
+    match err {
+        WorkerError::Unavailable(reason) => {
+            tracing::debug!(reason = %reason, "worker request unavailable");
+            ApiError::service_unavailable(format!("Engine unavailable: {reason}"))
+                .with_retry_after_secs(crate::error::UNAVAILABLE_RETRY_AFTER_SECS)
+        }
+        WorkerError::GpuBusy(message) => {
+            tracing::warn!(reason = %message, "worker GPU lock is busy");
+            ApiError::service_unavailable(format!("Engine unavailable: {message}"))
+                .with_retry_after_secs(crate::error::UNAVAILABLE_RETRY_AFTER_SECS)
         }
         WorkerError::Protocol(message) => {
             ApiError::internal(format!("Worker protocol error: {message}"))

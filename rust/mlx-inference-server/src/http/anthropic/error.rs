@@ -14,7 +14,7 @@
 //! reported with that type.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
@@ -28,6 +28,8 @@ pub struct AnthropicError {
     /// …), chosen from [`status`](Self::status) at construction.
     pub error_type: &'static str,
     pub message: String,
+    /// Optional `Retry-After` hint, carried through from an [`ApiError`].
+    pub retry_after_secs: Option<u32>,
 }
 
 impl AnthropicError {
@@ -37,7 +39,14 @@ impl AnthropicError {
             status,
             error_type: error_type_for(status),
             message: message.into(),
+            retry_after_secs: None,
         }
+    }
+
+    /// Attach a `Retry-After` hint in whole seconds (clamped to `u32::MAX`).
+    pub fn with_retry_after_secs(mut self, seconds: u64) -> Self {
+        self.retry_after_secs = Some(u32::try_from(seconds).unwrap_or(u32::MAX));
+        self
     }
 
     /// HTTP 529 `overloaded_error`, the Anthropic status for a saturated queue.
@@ -79,19 +88,30 @@ impl AnthropicError {
 
     /// Render one internal [`ApiError`] with the Anthropic type map.
     pub fn from_api(error: &ApiError) -> Self {
-        Self::new(error.status, error.body.message.clone())
+        let mut mapped = Self::new(error.status, error.body.message.clone());
+        mapped.retry_after_secs = error.retry_after_secs;
+        mapped
     }
 }
 
 impl From<ApiError> for AnthropicError {
     fn from(error: ApiError) -> Self {
-        Self::new(error.status, error.body.message)
+        let mut mapped = Self::new(error.status, error.body.message);
+        mapped.retry_after_secs = error.retry_after_secs;
+        mapped
     }
 }
 
 impl IntoResponse for AnthropicError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body())).into_response()
+        let retry_after = self.retry_after_secs;
+        let mut response = (self.status, Json(self.body())).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(u64::from(seconds)));
+        }
+        response
     }
 }
 

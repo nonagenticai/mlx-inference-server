@@ -18,11 +18,11 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::Stream;
 
 use crate::capability::Capability;
-use crate::error::ApiError;
+use crate::error::{ApiError, UNAVAILABLE_RETRY_AFTER_SECS};
 use crate::gpu_lock::{GpuLock, GpuLockGuard};
 
 /// Idle-park lifecycle state of a worker that can stop and respawn its engine.
@@ -196,6 +196,11 @@ impl WorkerStatus {
 pub enum WorkerError {
     /// No connection, or the connection died underneath the request.
     Unavailable(String),
+    /// The shared cross-process GPU lock was held for the whole bounded wait.
+    /// Kept distinct from a generic outage so every HTTP surface can return the
+    /// gpu-busy reason with a sensible `Retry-After` instead of "No models
+    /// loaded".
+    GpuBusy(String),
     /// The engine sent something the boundary does not allow.
     Protocol(String),
 }
@@ -204,6 +209,7 @@ impl std::fmt::Display for WorkerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(message) => write!(f, "engine unavailable: {message}"),
+            Self::GpuBusy(message) => write!(f, "{message}"),
             Self::Protocol(message) => write!(f, "engine protocol error: {message}"),
         }
     }
@@ -216,6 +222,11 @@ impl From<WorkerError> for ApiError {
         match err {
             WorkerError::Unavailable(message) => {
                 Self::service_unavailable(format!("Engine unavailable: {message}"))
+                    .with_retry_after_secs(UNAVAILABLE_RETRY_AFTER_SECS)
+            }
+            WorkerError::GpuBusy(message) => {
+                Self::service_unavailable(format!("Engine unavailable: {message}"))
+                    .with_retry_after_secs(UNAVAILABLE_RETRY_AFTER_SECS)
             }
             WorkerError::Protocol(message) => {
                 Self::internal(format!("Engine protocol error: {message}"))
@@ -278,6 +289,11 @@ pub struct GenerateStream {
     /// Holds the worker's in-flight accounting until this stream is dropped,
     /// so an idle park never stops the engine mid-generation.
     _idle_guard: Option<Box<dyn Send + Sync>>,
+    /// Resolves when the background generation task behind this stream ends
+    /// (naturally or by cancellation abort). Dropping a cancelled stream keeps
+    /// the GPU/idle guards alive until this fires, so the next process cannot
+    /// take the shared lock while the engine stream may still be decoding.
+    completion: Option<oneshot::Receiver<()>>,
 }
 
 impl GenerateStream {
@@ -294,6 +310,7 @@ impl GenerateStream {
             cancelled: AtomicBool::new(false),
             _gpu_guard: None,
             _idle_guard: None,
+            completion: None,
         }
     }
 
@@ -341,6 +358,45 @@ impl GenerateStream {
     pub fn with_idle_guard(mut self, guard: impl Send + Sync + 'static) -> Self {
         self._idle_guard = Some(Box::new(guard));
         self
+    }
+
+    /// Signal that resolves when the generation task behind this stream has
+    /// ended. A worker that owns a cancellation target attaches this so a
+    /// dropped/timed-out stream can hold its guards until cancellation is
+    /// complete.
+    pub fn with_completion(mut self, completion: oneshot::Receiver<()>) -> Self {
+        self.completion = Some(completion);
+        self
+    }
+}
+
+impl Drop for GenerateStream {
+    fn drop(&mut self) {
+        if !self.terminated {
+            self.cancel();
+        }
+        let gpu = self._gpu_guard.take();
+        let idle = self._idle_guard.take();
+        if gpu.is_none() && idle.is_none() {
+            return;
+        }
+        // A cancelled stream must not release the cross-process GPU lock (or
+        // the idle-park guard) until the engine-facing task has actually
+        // stopped. The task signals completion when it exits or is aborted.
+        if !self.terminated
+            && self.cancel_target.is_some()
+            && let Some(completion) = self.completion.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = completion.await;
+                drop(gpu);
+                drop(idle);
+            });
+            return;
+        }
+        drop(gpu);
+        drop(idle);
     }
 }
 
@@ -411,6 +467,29 @@ pub trait Worker: Send + Sync {
             "this worker does not forward engine capabilities".to_owned(),
         ))
     }
+    /// Forward a sequence of capability requests in order as one GPU unit.
+    ///
+    /// The default loops [`Self::forward`], stopping at the first `WorkerError`
+    /// or non-200 engine answer (the failing answer is included, so the caller
+    /// can pass it through unchanged). [`GpuLockedWorker`] overrides this to
+    /// acquire the shared lock **once** for the whole sequence, so a chunked
+    /// speech request cannot pay the lock wait once per piece.
+    async fn forward_batch(
+        &self,
+        capability: Capability,
+        requests: Vec<EngineRequest>,
+    ) -> Result<Vec<EngineResponse>, WorkerError> {
+        let mut responses = Vec::with_capacity(requests.len());
+        for request in requests {
+            let response = self.forward(capability, request).await?;
+            let failed = response.status != 200;
+            responses.push(response);
+            if failed {
+                break;
+            }
+        }
+        Ok(responses)
+    }
     /// Count `content` with the engine's own tokenizer, exactly as the engine
     /// would split it. Returns the number of token ids, not an estimate.
     ///
@@ -445,8 +524,10 @@ pub trait Worker: Send + Sync {
 /// A [`Worker`] that holds the host-wide GPU lock around every GPU request.
 ///
 /// `generate` moves the guard into the returned [`GenerateStream`], so a
-/// streaming chat response keeps the lock until the body ends; `forward`
-/// returns a buffered response and the guard lives until that call returns.
+/// streaming chat response keeps the lock until the body ends (and a dropped or
+/// timed-out stream keeps it until the background task has cancelled);
+/// `forward` returns a buffered response and the guard lives until that call
+/// returns; `forward_batch` holds one acquisition for the whole sequence.
 /// Metadata calls (`models`, `tokenize`, `ping`, `status`) stay lock-free.
 ///
 /// The inner worker's in-flight guard is entered *before* waiting on the GPU
@@ -474,7 +555,7 @@ impl Worker for GpuLockedWorker {
         let _in_flight = self.inner.in_flight_guard();
         let guard = match self.lock.acquire().await {
             Ok(guard) => guard,
-            Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
+            Err(err) => return Err(WorkerError::GpuBusy(err.to_string())),
         };
         let stream = self.inner.generate(req).await?;
         Ok(match guard {
@@ -495,9 +576,22 @@ impl Worker for GpuLockedWorker {
         let _in_flight = self.inner.in_flight_guard();
         let _guard = match self.lock.acquire().await {
             Ok(guard) => guard,
-            Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
+            Err(err) => return Err(WorkerError::GpuBusy(err.to_string())),
         };
         self.inner.forward(capability, request).await
+    }
+
+    async fn forward_batch(
+        &self,
+        capability: Capability,
+        requests: Vec<EngineRequest>,
+    ) -> Result<Vec<EngineResponse>, WorkerError> {
+        let _in_flight = self.inner.in_flight_guard();
+        let _guard = match self.lock.acquire().await {
+            Ok(guard) => guard,
+            Err(err) => return Err(WorkerError::GpuBusy(err.to_string())),
+        };
+        self.inner.forward_batch(capability, requests).await
     }
 
     async fn tokenize(&self, content: &str) -> Result<usize, WorkerError> {
@@ -695,5 +789,152 @@ mod gpu_lock_tests {
         let second = second.await.expect("join").expect("second generation");
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
         drop(second);
+    }
+
+    struct CancelCounter {
+        cancelled: AtomicUsize,
+    }
+
+    impl CancelTarget for CancelCounter {
+        fn cancel_generation(&self, _target_id: u64) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Returns a pending stream with a cancellation target and a completion
+    /// signal the test controls, like the real engine worker does.
+    struct DeferredStreamWorker {
+        calls: AtomicUsize,
+        cancel: Arc<CancelCounter>,
+        completion: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        _pending: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<WorkerEvent>>>,
+    }
+
+    impl DeferredStreamWorker {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                cancel: Arc::new(CancelCounter {
+                    cancelled: AtomicUsize::new(0),
+                }),
+                completion: std::sync::Mutex::new(None),
+                _pending: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Worker for DeferredStreamWorker {
+        async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+            Ok(Vec::new())
+        }
+
+        async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            *self._pending.lock().expect("pending") = Some(tx);
+            *self.completion.lock().expect("completion") = Some(done_tx);
+            let target: Arc<dyn CancelTarget> = self.cancel.clone();
+            Ok(GenerateStream::new(1, Some(target), rx).with_completion(done_rx))
+        }
+
+        async fn ping(&self) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn status(&self) -> WorkerStatus {
+            WorkerStatus::Up
+        }
+    }
+
+    fn empty_request() -> EngineRequest {
+        EngineRequest {
+            content_type: None,
+            body: Bytes::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_cancels_and_holds_the_lock_until_the_task_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let inner = Arc::new(DeferredStreamWorker::new());
+        let worker = Arc::new(GpuLockedWorker::new(
+            inner.clone(),
+            GpuLock::new(&path, Duration::from_secs(2)),
+        ));
+        let first = worker.generate(request()).await.expect("first generation");
+        drop(first);
+        assert_eq!(
+            inner.cancel.cancelled.load(Ordering::SeqCst),
+            1,
+            "dropping an unfinished stream must cancel the generation"
+        );
+
+        let w = Arc::clone(&worker);
+        let second = tokio::spawn(async move { w.generate(request()).await });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            1,
+            "the lock stays held until the cancelled stream task ends"
+        );
+        let completion = inner.completion.lock().expect("completion").take();
+        drop(completion);
+        let second = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("second generation must proceed once cancellation completes")
+            .expect("join")
+            .expect("second generation");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn forward_batch_acquires_the_shared_lock_once_and_reports_gpu_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let inner = Arc::new(SlowWorker::new());
+        // Hold the lock from this "other service".
+        let held = GpuLock::new(&path, Duration::from_millis(200))
+            .acquire()
+            .await
+            .expect("acquire")
+            .expect("guard");
+        let worker = Arc::new(GpuLockedWorker::new(
+            inner.clone(),
+            GpuLock::new(&path, Duration::from_millis(80)),
+        ));
+        let started = std::time::Instant::now();
+        let err = worker
+            .forward_batch(
+                Capability::Speech,
+                vec![empty_request(), empty_request(), empty_request()],
+            )
+            .await
+            .expect_err("lock is held");
+        assert!(matches!(err, WorkerError::GpuBusy(_)), "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "three pieces must pay one bounded lock wait, not three"
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        let responses = worker
+            .forward_batch(
+                Capability::Speech,
+                vec![empty_request(), empty_request(), empty_request()],
+            )
+            .await
+            .expect("batch acquires the lock");
+        assert_eq!(responses.len(), 3);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            inner.peak.load(Ordering::SeqCst),
+            1,
+            "one lock covers the whole batch"
+        );
     }
 }

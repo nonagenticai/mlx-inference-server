@@ -28,11 +28,20 @@ pub struct ErrorEnvelope {
     pub error: ErrorBody,
 }
 
+/// Seconds a caller is asked to wait after an engine-availability 503 (engine
+/// down, GPU lock busy, or the engine's own queue shed). Thirty seconds is a
+/// useful hint for every caller: long enough for a co-resident GPU job to
+/// finish without hammering the gateway, short enough to let a queued request
+/// retry well inside the shortest caller budget.
+pub const UNAVAILABLE_RETRY_AFTER_SECS: u64 = 30;
+
 /// An HTTP error that renders in the OpenAI envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub status: StatusCode,
     pub body: ErrorBody,
+    /// Optional `Retry-After` hint (whole seconds) rendered as an HTTP header.
+    pub retry_after_secs: Option<u32>,
 }
 
 impl ApiError {
@@ -47,6 +56,7 @@ impl ApiError {
                 code: Some(status.as_str().to_owned()),
                 param: None,
             },
+            retry_after_secs: None,
         }
     }
 
@@ -111,6 +121,12 @@ impl ApiError {
         self
     }
 
+    /// Attach a `Retry-After` hint in whole seconds (clamped to `u32::MAX`).
+    pub fn with_retry_after_secs(mut self, seconds: u64) -> Self {
+        self.retry_after_secs = Some(u32::try_from(seconds).unwrap_or(u32::MAX));
+        self
+    }
+
     pub fn envelope(&self) -> ErrorEnvelope {
         ErrorEnvelope {
             error: self.body.clone(),
@@ -126,6 +142,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Some(seconds) = self.retry_after_secs {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(u64::from(seconds)));
         }
         response
     }
