@@ -39,7 +39,8 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::worker::{
     CancelTarget, DeltaField, EngineRequest, EngineResponse, GenerateParams, GenerateRequest,
-    GenerateStream, ModelRecord, StopSequence, Worker, WorkerError, WorkerEvent, WorkerStatus,
+    GenerateStream, ModelRecord, StopSequence, Worker, WorkerError, WorkerEvent, WorkerSnapshot,
+    WorkerState, WorkerStatus,
 };
 
 /// Largest image payload the sidecar accepts, matching `MediaLimits` (20 MB).
@@ -267,77 +268,113 @@ impl MlxcelConfig {
     }
 }
 
-/// Front-side idle lifecycle of a spawned child.
-///
-/// While `Parking`, `Parked` or `Waking` the worker stays serviceable:
-/// `status()` remains `Up` (so `/health/ready` does not drain callers during a
-/// wake), `models()` answers with the configured model id and the supervisor
-/// owns the child's lifecycle instead of the health monitor. A request
-/// transitions `Parked -> Waking` and the supervisor reloads the child before
-/// the request is forwarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// Normal operation; the child is supervised as before.
-    Running,
-    /// A park was requested; the supervisor is stopping the child.
-    Parking,
-    /// The child is stopped; the supervisor waits for a wake.
-    Parked,
-    /// A request woke the worker; the supervisor is spawning/loading.
-    Waking,
-}
+// The front-side idle lifecycle states live in the public [`WorkerState`] enum
+// so `/health` and `/metrics` can report them.
+//
+// While `Parking`, `Parked` or `Waking` the worker stays serviceable:
+// `status()` remains `Up` (so `/health/ready` does not drain callers during a
+// wake), `models()` answers with the configured model id and the supervisor
+// owns the child's lifecycle instead of the health monitor. A request
+// transitions `Parked -> Waking` and the supervisor reloads the child before
+// the request is forwarded.
 
 struct IdleInner {
-    phase: Phase,
+    phase: WorkerState,
     in_flight: u64,
     last_activity: Instant,
+    parks_total: u64,
+    wakes_total: u64,
+    wake_started: Option<Instant>,
+    last_wake_seconds: Option<f64>,
+    activity_seq: u64,
 }
 
-/// Shared in-flight/idle state plus a watch channel for lifecycle transitions.
+/// Shared in-flight/idle state plus watch channels for lifecycle transitions
+/// and request-activity changes.
 struct IdleState {
     inner: Mutex<IdleInner>,
-    phase_tx: watch::Sender<Phase>,
+    phase_tx: watch::Sender<WorkerState>,
+    activity_tx: watch::Sender<u64>,
 }
 
 impl IdleState {
     fn new() -> Self {
-        let (phase_tx, _) = watch::channel(Phase::Running);
+        let (phase_tx, _) = watch::channel(WorkerState::Running);
+        let (activity_tx, _) = watch::channel(0_u64);
         Self {
             inner: Mutex::new(IdleInner {
-                phase: Phase::Running,
+                phase: WorkerState::Running,
                 in_flight: 0,
                 last_activity: Instant::now(),
+                parks_total: 0,
+                wakes_total: 0,
+                wake_started: None,
+                last_wake_seconds: None,
+                activity_seq: 0,
             }),
             phase_tx,
+            activity_tx,
         }
     }
 
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> WorkerState {
         lock(&self.inner).phase
     }
 
-    fn transition(&self, from: Phase, to: Phase) -> bool {
+    /// Bump the activity generation so waiters recompute their idle deadline.
+    fn signal_activity(inner: &mut IdleInner, tx: &watch::Sender<u64>) {
+        inner.activity_seq = inner.activity_seq.wrapping_add(1);
+        tx.send_replace(inner.activity_seq);
+    }
+
+    fn transition(&self, from: WorkerState, to: WorkerState) -> bool {
         let mut inner = lock(&self.inner);
         if inner.phase != from {
             return false;
         }
         inner.phase = to;
-        let _ = self.phase_tx.send(to);
+        match (from, to) {
+            (WorkerState::Parking, WorkerState::Parked) => inner.parks_total += 1,
+            (WorkerState::Parked, WorkerState::Waking) => {
+                inner.wakes_total += 1;
+                inner.wake_started = Some(Instant::now());
+            }
+            _ => {}
+        }
+        self.phase_tx.send_replace(to);
         true
     }
 
-    /// Force the lifecycle back to `Running` (used when the supervisor is
-    /// ready, failed a wake, or is exiting).
+    /// Force the lifecycle back to `Running` (used when a wake fails or
+    /// supervision is exiting). An abandoned wake records no duration.
     fn mark_running(&self) {
         let mut inner = lock(&self.inner);
-        if inner.phase != Phase::Running {
-            inner.phase = Phase::Running;
-            let _ = self.phase_tx.send(Phase::Running);
+        inner.wake_started = None;
+        if inner.phase != WorkerState::Running {
+            inner.phase = WorkerState::Running;
+            self.phase_tx.send_replace(WorkerState::Running);
+        }
+    }
+
+    /// The supervisor reached readiness: complete a wake (recording how long it
+    /// took since the request left `Parked`) and report `Running`.
+    fn startup_ready(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.phase == WorkerState::Waking
+            && let Some(started) = inner.wake_started.take()
+        {
+            inner.last_wake_seconds = Some(started.elapsed().as_secs_f64());
+        }
+        if inner.phase != WorkerState::Running {
+            inner.phase = WorkerState::Running;
+            self.phase_tx.send_replace(WorkerState::Running);
         }
     }
 
     fn touch(&self) {
-        lock(&self.inner).last_activity = Instant::now();
+        let mut inner = lock(&self.inner);
+        inner.last_activity = Instant::now();
+        Self::signal_activity(&mut inner, &self.activity_tx);
     }
 
     /// Account for one in-flight request. The guard drops when the request
@@ -346,6 +383,7 @@ impl IdleState {
         let mut inner = lock(&self.inner);
         inner.in_flight += 1;
         inner.last_activity = Instant::now();
+        Self::signal_activity(&mut inner, &self.activity_tx);
         drop(inner);
         RequestGuard {
             state: Arc::clone(self),
@@ -357,29 +395,36 @@ impl IdleState {
     /// request either counts as in-flight or sees `Parking` and waits to wake.
     fn try_begin_park(&self, window: Duration) -> bool {
         let mut inner = lock(&self.inner);
-        if inner.phase != Phase::Running || inner.in_flight != 0 {
+        if inner.phase != WorkerState::Running || inner.in_flight != 0 {
             return false;
         }
         if inner.last_activity.elapsed() < window {
             return false;
         }
-        inner.phase = Phase::Parking;
-        let _ = self.phase_tx.send(Phase::Parking);
+        inner.phase = WorkerState::Parking;
+        self.phase_tx.send_replace(WorkerState::Parking);
         true
     }
 
-    /// Short poll bound while waiting for the idle window to close.
-    fn idle_poll(&self, window: Duration) -> Duration {
-        const POLL: Duration = Duration::from_millis(50);
+    /// When the idle window closes, provided no request is in flight.
+    /// `None` means wait for an activity or phase change instead of a deadline.
+    fn park_deadline(&self, window: Duration) -> Option<Instant> {
         let inner = lock(&self.inner);
-        if inner.phase != Phase::Running || inner.in_flight != 0 {
-            return POLL;
+        if inner.phase != WorkerState::Running || inner.in_flight != 0 {
+            return None;
         }
-        let elapsed = inner.last_activity.elapsed();
-        if elapsed >= window {
-            return Duration::ZERO;
+        Some(inner.last_activity + window)
+    }
+
+    fn snapshot(&self) -> WorkerSnapshot {
+        let inner = lock(&self.inner);
+        WorkerSnapshot {
+            state: inner.phase,
+            parks_total: inner.parks_total,
+            wakes_total: inner.wakes_total,
+            last_wake_seconds: inner.last_wake_seconds,
+            sleeping: false,
         }
-        (window - elapsed).min(POLL)
     }
 }
 
@@ -393,6 +438,7 @@ impl Drop for RequestGuard {
         let mut inner = lock(&self.state.inner);
         inner.in_flight = inner.in_flight.saturating_sub(1);
         inner.last_activity = Instant::now();
+        IdleState::signal_activity(&mut inner, &self.state.activity_tx);
     }
 }
 
@@ -428,6 +474,13 @@ pub struct MlxcelWorker {
     cancel: Arc<CancelRegistry>,
     next_id: AtomicU64,
     shutdown: Arc<AtomicBool>,
+    /// Watch mirror of `shutdown` so background tasks wait without polling.
+    shutdown_tx: watch::Sender<bool>,
+    /// Watch mirror of supervisor completion for background tasks.
+    done_tx: watch::Sender<bool>,
+    /// Last `is_sleeping` reported by the engine's `/health`, refreshed by the
+    /// health monitor's existing probes.
+    engine_sleeping: AtomicBool,
     /// In-flight count and idle lifecycle for front-side parking.
     idle: Arc<IdleState>,
     /// Serializes wake-ups so concurrent requests wait on one reload.
@@ -437,6 +490,7 @@ pub struct MlxcelWorker {
 /// Signal the supervisor's completion on every return path.
 struct DoneGuard {
     done: Arc<Notify>,
+    done_tx: watch::Sender<bool>,
     idle: Arc<IdleState>,
 }
 
@@ -444,6 +498,7 @@ impl Drop for DoneGuard {
     fn drop(&mut self) {
         // Never leave a wake waiter stuck in `Waking` if supervision exits.
         self.idle.mark_running();
+        self.done_tx.send_replace(true);
         self.done.notify_one();
     }
 }
@@ -482,6 +537,9 @@ impl MlxcelWorker {
             stop_generation: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(Notify::new()),
             done: Arc::new(Notify::new()),
+            shutdown_tx: watch::channel(false).0,
+            done_tx: watch::channel(false).0,
+            engine_sleeping: AtomicBool::new(false),
             cancel: Arc::new(CancelRegistry {
                 in_flight: Mutex::new(HashMap::new()),
             }),
@@ -509,6 +567,7 @@ impl MlxcelWorker {
     /// process holding 20 GB of model memory.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_tx.send_replace(true);
         self.request_child_stop();
     }
 
@@ -594,6 +653,10 @@ impl MlxcelWorker {
 
     /// Watch for an idle spawned child and park it (stop and hold) once the
     /// configured window has elapsed with no in-flight request.
+    ///
+    /// Sleeps until the idle deadline and wakes on a request-activity bump, a
+    /// lifecycle transition, shutdown, or supervisor exit — never on a timer
+    /// while running or parked.
     fn spawn_idle_task(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
         tokio::spawn(async move {
@@ -605,27 +668,65 @@ impl MlxcelWorker {
                     return;
                 }
                 let window = worker.cfg.idle_park;
-                let phase = worker.idle.phase();
-                if phase != Phase::Running {
-                    // Wait for a lifecycle change (wake/park completes) or a
-                    // small timeout so shutdown is noticed while parked.
-                    let mut rx = worker.idle.phase_tx.subscribe();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        rx.wait_for(|p| *p != phase),
-                    )
-                    .await;
+                let mut phase_rx = worker.idle.phase_tx.subscribe();
+                let mut activity_rx = worker.idle.activity_tx.subscribe();
+                let mut shutdown_rx = worker.shutdown_tx.subscribe();
+                let mut done_rx = worker.done_tx.subscribe();
+                let phase = *phase_rx.borrow_and_update();
+                if phase != WorkerState::Running {
+                    // Parked/parking/waking owns the lifecycle; wait for a
+                    // return to Running, shutdown or supervisor exit.
+                    tokio::select! {
+                        _ = phase_rx.wait_for(|p| *p == WorkerState::Running) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
+                        _ = done_rx.wait_for(|v| *v) => return,
+                    }
                     continue;
                 }
-                if worker.status().is_up() && worker.idle.try_begin_park(window) {
-                    tracing::info!(
-                        idle_secs = window.as_secs_f64(),
-                        "mlxcel sidecar idle; parking the child"
-                    );
-                    worker.request_child_stop();
-                    continue;
+                match worker.idle.park_deadline(window) {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            if worker.status().is_up() && worker.idle.try_begin_park(window) {
+                                tracing::info!(
+                                    idle_secs = window.as_secs_f64(),
+                                    "mlxcel sidecar idle; parking the child"
+                                );
+                                worker.request_child_stop();
+                                continue;
+                            }
+                            if worker.status().is_up() {
+                                continue;
+                            }
+                            // Still loading (not up yet): wait for a status /
+                            // activity / lifecycle change instead of spinning.
+                            tokio::select! {
+                                _ = activity_rx.changed() => {}
+                                _ = phase_rx.changed() => {}
+                                _ = shutdown_rx.wait_for(|v| *v) => return,
+                                _ = done_rx.wait_for(|v| *v) => return,
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = tokio::time::sleep(deadline - now) => {}
+                                _ = activity_rx.changed() => {}
+                                _ = phase_rx.changed() => {}
+                                _ = shutdown_rx.wait_for(|v| *v) => return,
+                                _ = done_rx.wait_for(|v| *v) => return,
+                            }
+                        }
+                    }
+                    None => {
+                        // A request is in flight: wait for it to finish or for
+                        // a lifecycle/shutdown change.
+                        tokio::select! {
+                            _ = activity_rx.changed() => {}
+                            _ = phase_rx.changed() => {}
+                            _ = shutdown_rx.wait_for(|v| *v) => return,
+                            _ = done_rx.wait_for(|v| *v) => return,
+                        }
+                    }
                 }
-                tokio::time::sleep(worker.idle.idle_poll(window)).await;
             }
         });
     }
@@ -644,33 +745,36 @@ impl MlxcelWorker {
         let _serial = self.wake_lock.lock().await;
         loop {
             match self.idle.phase() {
-                Phase::Running => {
+                WorkerState::Running => {
                     if self.status().is_up() {
                         return Ok(());
                     }
                     return Err(WorkerError::Unavailable(self.status_note()));
                 }
-                Phase::Parking => {
+                WorkerState::Parking => {
                     // A request arrived while the child was still stopping:
                     // wait for the park to complete, then wake it.
                     let mut rx = self.idle.phase_tx.subscribe();
-                    let _ = rx.wait_for(|p| *p != Phase::Parking).await;
+                    let _ = rx.wait_for(|p| *p != WorkerState::Parking).await;
                 }
-                Phase::Parked => {
-                    if !self.idle.transition(Phase::Parked, Phase::Waking) {
+                WorkerState::Parked => {
+                    if !self
+                        .idle
+                        .transition(WorkerState::Parked, WorkerState::Waking)
+                    {
                         continue;
                     }
                     tracing::info!("mlxcel sidecar woken from idle park; reloading");
                     return self.await_wake().await;
                 }
-                Phase::Waking => return self.await_wake().await,
+                WorkerState::Waking => return self.await_wake().await,
             }
         }
     }
 
     async fn await_wake(&self) -> Result<(), WorkerError> {
         let mut rx = self.idle.phase_tx.subscribe();
-        let wait = rx.wait_for(|p| *p == Phase::Running);
+        let wait = rx.wait_for(|p| *p == WorkerState::Running);
         match tokio::time::timeout(self.cfg.ready_timeout, wait).await {
             Ok(Ok(_)) => {
                 if self.status().is_up() {
@@ -692,12 +796,17 @@ impl MlxcelWorker {
     fn spawn_supervisor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
         let done = Arc::clone(&worker.done);
+        let done_tx = worker.done_tx.clone();
         let idle = Arc::clone(&worker.idle);
         tokio::spawn(async move {
             // `shutdown_and_wait` waits on this, not on the pid: a supervisor
             // between children has no pid, and returning early there would
             // orphan the child it is about to own.
-            let _done = DoneGuard { done, idle };
+            let _done = DoneGuard {
+                done,
+                done_tx,
+                idle,
+            };
             let mut backoff = Duration::from_millis(250);
             let mut startup_failures: u32 = 0;
             let mut port_conflicts: u32 = 0;
@@ -706,7 +815,7 @@ impl MlxcelWorker {
                     return;
                 };
                 if worker.shutdown.load(Ordering::SeqCst) {
-                    if worker.idle.phase() == Phase::Parked {
+                    if worker.idle.phase() == WorkerState::Parked {
                         worker.set_status(WorkerStatus::Down {
                             since: SystemTime::now(),
                             reason: "supervision shutting down while parked".to_owned(),
@@ -717,13 +826,13 @@ impl MlxcelWorker {
                 // Parked: the child is already stopped and the worker stays
                 // serviceable. Hold here without respawning until a request
                 // transitions `Parked -> Waking` (or shutdown arrives).
-                if worker.idle.phase() == Phase::Parked {
-                    let mut rx = worker.idle.phase_tx.subscribe();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        rx.wait_for(|p| *p != Phase::Parked),
-                    )
-                    .await;
+                if worker.idle.phase() == WorkerState::Parked {
+                    let mut phase_rx = worker.idle.phase_tx.subscribe();
+                    let mut shutdown_rx = worker.shutdown_tx.subscribe();
+                    tokio::select! {
+                        _ = phase_rx.wait_for(|p| *p != WorkerState::Parked) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => {}
+                    }
                     continue;
                 }
                 // mlxcel loads the checkpoint *before* it binds, so spawning
@@ -757,7 +866,7 @@ impl MlxcelWorker {
                 // Initial start and crash restarts report `Connecting`; a wake
                 // from idle park was already `Up` and stays serviceable while
                 // the child reloads, so probes do not drain callers mid-wake.
-                if worker.idle.phase() != Phase::Waking {
+                if worker.idle.phase() != WorkerState::Waking {
                     worker.set_status(WorkerStatus::Connecting);
                 }
                 let mut child = match worker.spawn_child() {
@@ -849,7 +958,7 @@ impl MlxcelWorker {
                     Startup::Ready => {
                         startup_failures = 0;
                         worker.set_status(WorkerStatus::Up);
-                        worker.idle.mark_running();
+                        worker.idle.startup_ready();
                         worker.idle.touch();
                         tracing::info!(port = worker.cfg.port, "mlxcel sidecar ready");
                         backoff = Duration::from_millis(250);
@@ -867,7 +976,7 @@ impl MlxcelWorker {
                         // `/health` reader never sees a pid that is gone.
                         worker.clear_child();
                         let parking = !worker.shutdown.load(Ordering::SeqCst)
-                            && worker.idle.phase() == Phase::Parking;
+                            && worker.idle.phase() == WorkerState::Parking;
                         if parking {
                             // Idle park: stop the child but keep the worker Up
                             // and serviceable; the supervisor holds in `Parked`
@@ -875,7 +984,9 @@ impl MlxcelWorker {
                             if requested.is_none() {
                                 stop_child(&mut child, worker.stop_grace()).await;
                             }
-                            worker.idle.transition(Phase::Parking, Phase::Parked);
+                            worker
+                                .idle
+                                .transition(WorkerState::Parking, WorkerState::Parked);
                             tracing::info!(port = worker.cfg.port, "mlxcel sidecar parked");
                             continue;
                         }
@@ -950,9 +1061,11 @@ impl MlxcelWorker {
                         let grace = worker.stop_grace();
                         stop_child(&mut child, grace).await;
                         let parking = !worker.shutdown.load(Ordering::SeqCst)
-                            && worker.idle.phase() == Phase::Parking;
+                            && worker.idle.phase() == WorkerState::Parking;
                         if parking {
-                            worker.idle.transition(Phase::Parking, Phase::Parked);
+                            worker
+                                .idle
+                                .transition(WorkerState::Parking, WorkerState::Parked);
                             tracing::info!(port = worker.cfg.port, "mlxcel sidecar parked");
                             continue;
                         }
@@ -985,6 +1098,7 @@ impl MlxcelWorker {
     /// wedge the worker forever.
     fn spawn_monitor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
+        let mut shutdown_rx = worker.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut failures: u32 = 0;
             loop {
@@ -994,21 +1108,30 @@ impl MlxcelWorker {
                 if worker.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                if worker.idle.phase() != Phase::Running {
+                if worker.idle.phase() != WorkerState::Running {
                     // Parked/parking/waking owns the child's lifecycle: a
                     // stopped child is intentional and must not be declared
-                    // Down or restarted by the health watchdog.
+                    // Down or restarted by the health watchdog. Wait for the
+                    // worker to run again instead of polling.
                     failures = 0;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let mut phase_rx = worker.idle.phase_tx.subscribe();
+                    tokio::select! {
+                        _ = phase_rx.wait_for(|p| *p == WorkerState::Running) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
+                    }
                     continue;
                 }
                 let was_up = worker.status().is_up();
                 let ping = worker.ping().await;
-                if worker.idle.phase() != Phase::Running {
+                if worker.idle.phase() != WorkerState::Running {
                     // A park started while the probe was in flight; ignore its
                     // outcome and let the idle transition own the state.
                     failures = 0;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let mut phase_rx = worker.idle.phase_tx.subscribe();
+                    tokio::select! {
+                        _ = phase_rx.wait_for(|p| *p == WorkerState::Running) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
+                    }
                     continue;
                 }
                 match ping {
@@ -1056,7 +1179,10 @@ impl MlxcelWorker {
                     // supervisor owns startup, and a cheap probe costs nothing.
                     Duration::from_millis(250)
                 };
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.wait_for(|v| *v) => return,
+                }
             }
         });
     }
@@ -1155,14 +1281,27 @@ impl MlxcelWorker {
     async fn health(&self) -> Result<(), WorkerError> {
         let request = self.get("/health")?.timeout(Duration::from_secs(2));
         let response = request.send().await.map_err(|err| {
+            self.engine_sleeping.store(false, Ordering::Relaxed);
             WorkerError::Unavailable(format!("mlxcel /health request failed: {err}"))
         })?;
-        if response.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
+            // Reuse the monitor's existing probe to cache the engine's own
+            // `is_sleeping` report (`--sleep-idle-seconds`): no extra request,
+            // no wake, and a body that omits the field reads as awake.
+            let sleeping = match response.bytes().await {
+                Ok(body) => serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("is_sleeping").and_then(Value::as_bool))
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            self.engine_sleeping.store(sleeping, Ordering::Relaxed);
             Ok(())
         } else {
+            self.engine_sleeping.store(false, Ordering::Relaxed);
             Err(WorkerError::Unavailable(format!(
-                "mlxcel /health returned {}",
-                response.status()
+                "mlxcel /health returned {status}"
             )))
         }
     }
@@ -1298,7 +1437,7 @@ impl Worker for MlxcelWorker {
         // green (a live GET during `Waking` would hit a child that is not
         // listening yet) and callers keep sending traffic that wakes the
         // worker.
-        if self.idle.phase() != Phase::Running {
+        if self.idle.phase() != WorkerState::Running {
             return Ok(vec![self.model_record(None)]);
         }
         if !self.status().is_up() {
@@ -1381,7 +1520,7 @@ impl Worker for MlxcelWorker {
         // Tokenize is a metadata call and is not wrapped by the GPU lock, so
         // it must not trigger a model reload; while parked it answers as an
         // unavailable engine (the next generate/forward wakes the child).
-        if !matches!(self.idle.phase(), Phase::Running) {
+        if !matches!(self.idle.phase(), WorkerState::Running) {
             return Err(WorkerError::Unavailable(
                 "mlxcel sidecar is parked or waking".to_owned(),
             ));
@@ -1423,6 +1562,13 @@ impl Worker for MlxcelWorker {
 
     fn status(&self) -> WorkerStatus {
         lock(&self.status).clone()
+    }
+
+    fn snapshot(&self) -> WorkerSnapshot {
+        let idle = self.idle.snapshot();
+        let sleeping =
+            idle.state == WorkerState::Running && self.engine_sleeping.load(Ordering::Relaxed);
+        WorkerSnapshot { sleeping, ..idle }
     }
 
     fn in_flight_guard(&self) -> Option<Box<dyn Send + Sync>> {
@@ -1959,6 +2105,64 @@ mod tests {
         assert_eq!(cfg.image_model.as_deref(), Some("/models/moss-compact"));
         assert_eq!(cfg.model_id, "/models/moss-compact");
         assert_eq!(cfg.capabilities, vec![Capability::Image]);
+    }
+
+    #[test]
+    fn idle_state_tracks_phase_counters_and_wake_duration() {
+        let state = Arc::new(IdleState::new());
+        assert_eq!(state.snapshot().state, WorkerState::Running);
+        assert_eq!(state.snapshot().parks_total, 0);
+        assert!(!state.try_begin_park(Duration::from_secs(60)));
+
+        assert!(state.try_begin_park(Duration::ZERO));
+        assert_eq!(state.snapshot().state, WorkerState::Parking);
+        assert_eq!(state.snapshot().parks_total, 0);
+
+        assert!(state.transition(WorkerState::Parking, WorkerState::Parked));
+        assert_eq!(state.snapshot().state, WorkerState::Parked);
+        assert_eq!(state.snapshot().parks_total, 1);
+
+        assert!(state.transition(WorkerState::Parked, WorkerState::Waking));
+        assert_eq!(state.snapshot().state, WorkerState::Waking);
+        assert_eq!(state.snapshot().wakes_total, 1);
+        assert_eq!(state.snapshot().last_wake_seconds, None);
+
+        state.startup_ready();
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.state, WorkerState::Running);
+        assert_eq!(snapshot.parks_total, 1);
+        assert_eq!(snapshot.wakes_total, 1);
+        assert!(snapshot.last_wake_seconds.expect("wake duration") >= 0.0);
+    }
+
+    #[test]
+    fn a_failed_wake_records_no_duration() {
+        let state = Arc::new(IdleState::new());
+        assert!(state.try_begin_park(Duration::ZERO));
+        assert!(state.transition(WorkerState::Parking, WorkerState::Parked));
+        assert!(state.transition(WorkerState::Parked, WorkerState::Waking));
+
+        state.mark_running();
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.state, WorkerState::Running);
+        assert_eq!(snapshot.wakes_total, 1);
+        assert_eq!(snapshot.last_wake_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_request_blocks_parking_and_wakes_activity_waiters() {
+        let state = Arc::new(IdleState::new());
+        let mut activity = state.activity_tx.subscribe();
+        let guard = state.enter();
+        assert_eq!(state.park_deadline(Duration::ZERO), None);
+        assert!(!state.try_begin_park(Duration::ZERO));
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), activity.changed())
+            .await
+            .expect("request completion notifies the idle task")
+            .expect("activity channel open");
+        assert!(state.park_deadline(Duration::ZERO).is_some());
     }
 
     #[test]

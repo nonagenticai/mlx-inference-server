@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Idle observability: `/health` reports `worker_state` (`running|parking|parked|waking`),
+  `parked` and the engine's cached `is_sleeping` (from the existing health monitor probes);
+  `/metrics` appends `mlx_inference_worker_parked`, `mlx_inference_idle_parks_total`,
+  `mlx_inference_idle_wakes_total`, `mlx_inference_idle_wake_seconds` and
+  `mlx_inference_worker_sleeping` after the frozen reference families.
+- The idle park task, parked supervisor and health monitor wait on lifecycle/activity watches
+  and deadlines instead of polling every 25–250 ms; parked/running hosts no longer wake
+  repeatedly while idle, and wake latency is unchanged.
+
 - TTS engine/model switching is configuration: `TTS_PROVIDER`, `TTS_DEFAULT_VOICE`,
   `TTS_ACCEPTED_PROVIDERS`, `TTS_ENGINE_MAX_CHARS` and `MLXCEL_SPEECH_TIMEOUT_SECS`
   (defaults unchanged: provider `kokoro`, voice `af_heart`, 4096 chars, 120 s). The legacy

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::stats::UsageRecord;
+use crate::worker::{WorkerSnapshot, WorkerState};
 
 /// Media type `PlainTextResponse(..., media_type=...)` sets in the reference.
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -64,8 +65,15 @@ impl Metrics {
         }
     }
 
-    /// Render the exact Prometheus text body the reference returns.
+    /// Render the Prometheus text body with the idle metrics at their default
+    /// (running, zero) values.
     pub fn render(&self) -> String {
+        self.render_with(&WorkerSnapshot::default())
+    }
+
+    /// Render the Prometheus text body plus the idle-park observability
+    /// families, which follow the frozen reference families.
+    pub fn render_with(&self, worker: &WorkerSnapshot) -> String {
         let gauges = *self.lock_gauges();
         let mut body = String::with_capacity(1_024);
 
@@ -120,6 +128,49 @@ impl Metrics {
             "mlx_inference_peak_memory_gb {}",
             prometheus_value(gauges.peak_memory_gb)
         );
+
+        // Idle-park observability. Appended after the frozen reference families
+        // so a reference-only consumer keeps reading the same prefix, while
+        // operators can see parked/waking vs running on this host.
+        let parked = u8::from(worker.state == WorkerState::Parked);
+        body.push_str(
+            "# HELP mlx_inference_worker_parked Whether the worker is idle-parked (1) or not (0); parked is true only while the engine child is stopped and held.\n",
+        );
+        body.push_str("# TYPE mlx_inference_worker_parked gauge\n");
+        let _ = writeln!(body, "mlx_inference_worker_parked {parked}");
+
+        body.push_str("# HELP mlx_inference_idle_parks_total Idle park cycles completed.\n");
+        body.push_str("# TYPE mlx_inference_idle_parks_total counter\n");
+        let _ = writeln!(
+            body,
+            "mlx_inference_idle_parks_total {}",
+            worker.parks_total
+        );
+
+        body.push_str("# HELP mlx_inference_idle_wakes_total Wakes started from an idle park.\n");
+        body.push_str("# TYPE mlx_inference_idle_wakes_total counter\n");
+        let _ = writeln!(
+            body,
+            "mlx_inference_idle_wakes_total {}",
+            worker.wakes_total
+        );
+
+        body.push_str(
+            "# HELP mlx_inference_idle_wake_seconds Duration of the last completed idle-park wake in seconds.\n",
+        );
+        body.push_str("# TYPE mlx_inference_idle_wake_seconds gauge\n");
+        let _ = writeln!(
+            body,
+            "mlx_inference_idle_wake_seconds {}",
+            prometheus_value(worker.last_wake_seconds)
+        );
+
+        let sleeping = u8::from(worker.sleeping);
+        body.push_str(
+            "# HELP mlx_inference_worker_sleeping Whether the engine reports its chat batch worker sleeping (1) or not (0).\n",
+        );
+        body.push_str("# TYPE mlx_inference_worker_sleeping gauge\n");
+        let _ = writeln!(body, "mlx_inference_worker_sleeping {sleeping}");
 
         body
     }
@@ -239,5 +290,37 @@ mod tests {
         assert!(body.contains("\nmlx_inference_ttft_seconds 0\n"));
         assert!(body.contains("\nmlx_inference_completion_tokens_per_second 0\n"));
         assert!(body.contains("\nmlx_inference_peak_memory_gb 0\n"));
+        assert!(body.contains("\nmlx_inference_worker_parked 0\n"));
+        assert!(body.contains("\nmlx_inference_idle_parks_total 0\n"));
+        assert!(body.contains("\nmlx_inference_idle_wakes_total 0\n"));
+        assert!(body.contains("\nmlx_inference_idle_wake_seconds 0\n"));
+        assert!(body.contains("\nmlx_inference_worker_sleeping 0\n"));
+    }
+
+    #[test]
+    fn idle_metrics_render_from_the_worker_snapshot() {
+        let snapshot = WorkerSnapshot {
+            state: WorkerState::Parked,
+            parks_total: 2,
+            wakes_total: 1,
+            last_wake_seconds: Some(1.5),
+            sleeping: true,
+        };
+        let body = Metrics::new().render_with(&snapshot);
+        assert!(body.contains("\nmlx_inference_worker_parked 1\n"));
+        assert!(body.contains("\nmlx_inference_idle_parks_total 2\n"));
+        assert!(body.contains("\nmlx_inference_idle_wakes_total 1\n"));
+        assert!(body.contains("\nmlx_inference_idle_wake_seconds 1.5\n"));
+        assert!(body.contains("\nmlx_inference_worker_sleeping 1\n"));
+
+        let waking = WorkerSnapshot {
+            state: WorkerState::Waking,
+            ..snapshot
+        };
+        let body = Metrics::new().render_with(&waking);
+        assert!(
+            body.contains("\nmlx_inference_worker_parked 0\n"),
+            "parked gauge is 0 while waking"
+        );
     }
 }

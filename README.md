@@ -80,12 +80,25 @@ seconds to a minute; `/health/live` answers immediately while `/health` reports
 | GET | `/v1/models` | Loaded models with `owned_by` and `max_context_length`; the Anthropic list shape when `anthropic-version` is sent |
 | GET | `/v1/models/{model_id}` | One model; ids containing `/` work |
 | GET | `/v1/stats` | The last 50 completed requests, newest last |
-| GET | `/metrics` | Prometheus text exposition |
+| GET | `/metrics` | Prometheus text exposition, including idle-park state and counters |
 | GET | `/model/info` | Detailed model information |
 | GET | `/` and `/ui` | The browser console |
-| GET | `/health` | Status, loaded models, default model, fingerprint |
+| GET | `/health` | Status, loaded models, default model, fingerprint, worker state |
 | GET | `/health/ready` | 503 until the engine is up |
 | GET | `/health/live` | Process liveness |
+
+`/health` also reports the idle lifecycle: `worker_state` is one of
+`running`, `parking`, `parked` or `waking`, `parked` is true only while the engine child is
+stopped and held for a wake, and `is_sleeping` mirrors the engine's own
+`is_sleeping` field (the chat batch worker slumbering under `MLXCEL_SLEEP_IDLE_SECS`),
+cached from the health monitor's existing `/health` probes so serving `/health` never
+adds an engine request or wakes a parked child. `/metrics` appends the idle families after
+the frozen reference families: `mlx_inference_worker_parked` (0/1; 1 only while `parked`),
+`mlx_inference_idle_parks_total`, `mlx_inference_idle_wakes_total`,
+`mlx_inference_idle_wake_seconds` (duration of the last completed wake) and
+`mlx_inference_worker_sleeping` (0/1). Counters and durations are accurate through
+`running -> parking -> parked -> waking -> running`; a failed wake counts as a wake attempt
+but records no duration.
 
 Each host serves a subset of the capability routes below, named by
 `MLXCEL_CAPABILITIES` (chat, embedding, rerank, speech, transcription). A
@@ -168,8 +181,8 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_WATCHDOG_KILL_SECS` | `10` | A watchdog restart waits this long after SIGTERM, then SIGKILLs |
 | `MLXCEL_GENERATE_TIMEOUT_SECS` | `60` | Budget on time-to-headers for a chat generation (the stream itself is not cut) |
 | `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
-| `MLXCEL_SLEEP_IDLE_SECS` | — | **Spawned chat/vision hosts only.** When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+). Rejected at startup on an image-only host, which has no batch worker to sleep |
-| `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | **Spawned children only (`MLXCEL_SPAWN=true`).** Front-side idle park: stop the engine after N idle seconds with no in-flight request and respawn on the next `generate`/`forward`. Rejected at startup with `MLXCEL_SPAWN=false`. `/v1/models`, `/health` and `/health/ready` stay green through `Parking`, `Parked` and `Waking`; `/v1/messages/count_tokens` during a park answers 503 `overloaded_error` and does not wake the child |
+| `MLXCEL_SLEEP_IDLE_SECS` | — | **Spawned chat/vision hosts only.** When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+). Its `is_sleeping` report is cached by the health monitor and exposed on `/health` and `/metrics` (`mlx_inference_worker_sleeping`). Rejected at startup on an image-only host, which has no batch worker to sleep |
+| `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | **Spawned children only (`MLXCEL_SPAWN=true`).** Front-side idle park: stop the engine after N idle seconds with no in-flight request and respawn on the next `generate`/`forward`. Rejected at startup with `MLXCEL_SPAWN=false`. `/v1/models`, `/health` and `/health/ready` stay green through `Parking`, `Parked` and `Waking`; `/v1/messages/count_tokens` during a park answers 503 `overloaded_error` and does not wake the child. State, counters and the last wake duration are exposed on `/health` (`worker_state`, `parked`) and `/metrics`; the idle task and parked supervisor wait on watches/deadlines instead of polling |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
 | `TTS_PROVIDER` | `kokoro` | Speech provider name reported by `/api/tts/synthesize` and matched against `provider` |

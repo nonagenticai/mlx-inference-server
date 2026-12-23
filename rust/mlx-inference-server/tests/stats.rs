@@ -31,7 +31,7 @@ fn app(stats: Arc<Stats>, metrics: Arc<Metrics>) -> Router {
     // `/v1/stats` and `/metrics` are separate constructors on purpose: the
     // latter carries no API-key dependency in the reference.
     stats_routes(stats, metrics.clone(), Some(DEFAULT_MODEL.to_owned()))
-        .merge(metrics_only_routes(metrics))
+        .merge(metrics_only_routes(metrics, None))
 }
 
 fn record(

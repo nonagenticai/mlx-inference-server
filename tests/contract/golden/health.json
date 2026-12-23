@@ -20,7 +20,10 @@
       "system_fingerprint": "fp-NORM",
       "capabilities": {
         "chat": "up"
-      }
+      },
+      "worker_state": "running",
+      "parked": false,
+      "is_sleeping": false
     }
   }
 }

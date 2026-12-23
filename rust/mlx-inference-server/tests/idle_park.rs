@@ -22,7 +22,7 @@ use mlx_inference_server::http::{AppState, router};
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 use mlx_inference_server::worker::{
     EngineRequest, GenerateParams, GenerateRequest, GenerateStream, GpuLockedWorker, Worker,
-    WorkerError, WorkerEvent,
+    WorkerError, WorkerEvent, WorkerState,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -167,9 +167,9 @@ impl TestEngine {
 
     async fn wait_parked(&self, pid: u32) {
         wait_for(
-            || !is_alive(pid),
+            || !is_alive(pid) && self.worker.snapshot().state == WorkerState::Parked,
             Duration::from_secs(8),
-            "the idle child to be stopped",
+            "the idle child to be parked",
         )
         .await;
     }
@@ -240,6 +240,28 @@ async fn body_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("body is JSON")
 }
 
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body collects")
+        .to_bytes();
+    String::from_utf8(bytes.to_vec()).expect("body is UTF-8")
+}
+
+/// Read one sample's value out of a Prometheus text body.
+fn metric_value(body: &str, name: &str) -> f64 {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix(name)
+            && let Some(value) = rest.strip_prefix(' ')
+        {
+            return value.trim().parse().expect("metric value is a number");
+        }
+    }
+    panic!("metric {name} missing from body:\n{body}");
+}
+
 #[tokio::test]
 async fn an_idle_child_is_parked_and_health_and_readiness_stay_green() {
     let engine = TestEngine::spawn(Duration::from_millis(200));
@@ -261,11 +283,32 @@ async fn an_idle_child_is_parked_and_health_and_readiness_stay_green() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, json!({"ready": true}));
 
-    let response = get_path(app, "/health").await;
+    let response = get_path(app.clone(), "/health").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["status"], "healthy");
     assert_eq!(body["models_loaded"], json!(["test-model"]));
+    assert_eq!(body["worker_state"], "parked");
+    assert_eq!(body["parked"], true);
+    assert_eq!(body["is_sleeping"], false);
+
+    let response = get_path(app, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics = body_text(response).await;
+    assert_eq!(metric_value(&metrics, "mlx_inference_worker_parked"), 1.0);
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_parks_total"),
+        1.0
+    );
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_wakes_total"),
+        0.0
+    );
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_wake_seconds"),
+        0.0
+    );
+    assert_eq!(metric_value(&metrics, "mlx_inference_worker_sleeping"), 0.0);
 
     engine.cleanup().await;
 }
@@ -295,16 +338,20 @@ async fn a_generate_request_wakes_a_parked_child_and_concurrent_callers_wait() {
     let first_pid = engine.up().await;
     engine.wait_parked(first_pid).await;
 
-    let (a, b) = tokio::join!(
-        async {
-            let stream = engine.worker.generate(generate_request()).await?;
-            Ok::<_, WorkerError>(drain(stream).await)
-        },
-        async {
-            let stream = engine.worker.generate(generate_request()).await?;
-            Ok::<_, WorkerError>(drain(stream).await)
-        },
-    );
+    let (a, b) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            async {
+                let stream = engine.worker.generate(generate_request()).await?;
+                Ok::<_, WorkerError>(drain(stream).await)
+            },
+            async {
+                let stream = engine.worker.generate(generate_request()).await?;
+                Ok::<_, WorkerError>(drain(stream).await)
+            },
+        )
+    })
+    .await
+    .expect("a parked worker wakes promptly without polling");
     for result in [a, b] {
         let events = result.expect("a concurrent wake request must not fail with 503");
         assert!(
@@ -322,6 +369,14 @@ async fn a_generate_request_wakes_a_parked_child_and_concurrent_callers_wait() {
     );
     assert!(is_alive(second_pid));
     assert!(engine.worker.status().is_up());
+    let snapshot = engine.worker.snapshot();
+    assert_eq!(snapshot.state, WorkerState::Running);
+    assert_eq!(snapshot.parks_total, 1);
+    assert_eq!(snapshot.wakes_total, 1);
+    assert!(
+        snapshot.last_wake_seconds.expect("wake duration recorded") > 0.0,
+        "a completed wake records its duration"
+    );
 
     engine.cleanup().await;
 }
@@ -426,6 +481,46 @@ async fn the_sleep_idle_flag_is_omitted_when_unset() {
     engine.cleanup().await;
 }
 
+#[tokio::test]
+async fn engine_sleeping_is_cached_from_the_health_monitor_probes() {
+    let engine = TestEngine::spawn(Duration::ZERO);
+    let _pid = engine.up().await;
+    assert!(!engine.worker.snapshot().sleeping, "awake by default");
+
+    let app = router(AppState::new(
+        engine.config.clone(),
+        Arc::clone(&engine.worker) as Arc<dyn Worker>,
+    ));
+
+    engine.set_health("sleeping");
+    wait_for(
+        || engine.worker.snapshot().sleeping,
+        Duration::from_secs(6),
+        "the monitor to cache is_sleeping",
+    )
+    .await;
+    let response = get_path(app.clone(), "/health").await;
+    let body = body_json(response).await;
+    assert_eq!(body["is_sleeping"], true);
+
+    let response = get_path(app.clone(), "/metrics").await;
+    let metrics = body_text(response).await;
+    assert_eq!(metric_value(&metrics, "mlx_inference_worker_sleeping"), 1.0);
+
+    engine.set_health("ok");
+    wait_for(
+        || !engine.worker.snapshot().sleeping,
+        Duration::from_secs(6),
+        "the monitor to observe the engine awake again",
+    )
+    .await;
+    let response = get_path(app, "/health").await;
+    let body = body_json(response).await;
+    assert_eq!(body["is_sleeping"], false);
+
+    engine.cleanup().await;
+}
+
 /// Drive a parked worker into `Waking` with the replacement child unable to
 /// become healthy, then assert `/health`, `/health/ready` and `/v1/models` stay
 /// green for the whole wake window. Once the engine recovers, the wake request
@@ -462,6 +557,8 @@ async fn assert_serviceable_during_waking(engine: &TestEngine, model_id: &str, c
     assert_eq!(body["models_loaded"], json!([model_id]));
     assert_eq!(body["default_model"], json!(model_id));
     assert_eq!(body["capabilities"][capability], json!("up"));
+    assert_eq!(body["worker_state"], "waking");
+    assert_eq!(body["parked"], false);
 
     let response = get_path(app.clone(), "/health/ready").await;
     assert_eq!(
@@ -471,10 +568,23 @@ async fn assert_serviceable_during_waking(engine: &TestEngine, model_id: &str, c
     );
     assert_eq!(body_json(response).await, json!({"ready": true}));
 
-    let response = get_path(app, "/v1/models").await;
+    let response = get_path(app.clone(), "/v1/models").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["data"][0]["id"], json!(model_id));
+
+    let response = get_path(app.clone(), "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics = body_text(response).await;
+    assert_eq!(metric_value(&metrics, "mlx_inference_worker_parked"), 0.0);
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_parks_total"),
+        1.0
+    );
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_wakes_total"),
+        1.0
+    );
 
     // Let the wake finish and prove the request that woke it still completes.
     engine.set_health("ok");
@@ -494,6 +604,27 @@ async fn assert_serviceable_during_waking(engine: &TestEngine, model_id: &str, c
     assert_ne!(second_pid, first_pid);
     assert!(is_alive(second_pid));
     assert!(engine.worker.status().is_up());
+
+    let response = get_path(app.clone(), "/health").await;
+    let body = body_json(response).await;
+    assert_eq!(body["worker_state"], "running");
+    assert_eq!(body["parked"], false);
+
+    let response = get_path(app, "/metrics").await;
+    let metrics = body_text(response).await;
+    assert_eq!(metric_value(&metrics, "mlx_inference_worker_parked"), 0.0);
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_parks_total"),
+        1.0
+    );
+    assert_eq!(
+        metric_value(&metrics, "mlx_inference_idle_wakes_total"),
+        1.0
+    );
+    assert!(
+        metric_value(&metrics, "mlx_inference_idle_wake_seconds") > 0.0,
+        "the completed wake duration is exposed"
+    );
 
     engine.cleanup().await;
 }
