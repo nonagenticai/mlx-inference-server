@@ -1220,6 +1220,19 @@ impl MlxcelWorker {
                     continue;
                 }
                 let was_up = worker.status().is_up();
+                if worker.cfg.spawn && !was_up {
+                    // The supervisor owns a spawned child's startup and
+                    // restart, including its readiness probes. Probing here
+                    // would duplicate those and could consume an engine's
+                    // limited startup probe allowance; wait until the
+                    // supervisor marks the child up.
+                    failures = 0;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
+                    }
+                    continue;
+                }
                 let mut probe = match worker.ping().await {
                     Ok(()) => Ok(()),
                     Err(err) => Err(ProbeFailure::Health(err)),
