@@ -168,6 +168,8 @@ Everything is environment. The launcher sets the first block for local use.
 | `MLXCEL_WATCHDOG_KILL_SECS` | `10` | A watchdog restart waits this long after SIGTERM, then SIGKILLs |
 | `MLXCEL_GENERATE_TIMEOUT_SECS` | `60` | Budget on time-to-headers for a chat generation (the stream itself is not cut) |
 | `MLXCEL_TOKENIZE_TIMEOUT_SECS` | `30` | Total budget for one `/tokenize` call |
+| `MLXCEL_SLEEP_IDLE_SECS` | — | When set, spawn the engine with `--sleep-idle-seconds N`: the chat/vision batch worker unloads weights and caches after N idle seconds and reloads transparently (mlxcel 0.8.1+) |
+| `MLXCEL_IDLE_PARK_SECS` | — (`0` disables) | Front-side idle park for spawned children: stop the engine after N idle seconds and respawn on the next `generate`/`forward`; `/health` and `/health/ready` stay green while parked |
 | `MLXCEL_LOG_FILE` | `logs/mlxcel-sidecar.log` | Engine log destination |
 | `MLXCEL_LOG_LEVEL` | `info` | Engine `RUST_LOG` level |
 | `TTS_PROVIDER` | `kokoro` | Speech provider name reported by `/api/tts/synthesize` and matched against `provider` |

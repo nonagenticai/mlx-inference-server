@@ -221,6 +221,9 @@ pub struct GenerateStream {
     /// Cross-process GPU lock held until this stream is dropped. `None` when
     /// the host has not configured a shared lock file.
     _gpu_guard: Option<GpuLockGuard>,
+    /// Holds the worker's in-flight accounting until this stream is dropped,
+    /// so an idle park never stops the engine mid-generation.
+    _idle_guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl GenerateStream {
@@ -236,6 +239,7 @@ impl GenerateStream {
             terminated: false,
             cancelled: AtomicBool::new(false),
             _gpu_guard: None,
+            _idle_guard: None,
         }
     }
 
@@ -276,6 +280,12 @@ impl GenerateStream {
     /// Keep `guard` alive for as long as this stream is held.
     pub fn with_gpu_guard(mut self, guard: GpuLockGuard) -> Self {
         self._gpu_guard = Some(guard);
+        self
+    }
+
+    /// Keep an idle-accounting guard alive for as long as this stream is held.
+    pub fn with_idle_guard(mut self, guard: impl Send + Sync + 'static) -> Self {
+        self._idle_guard = Some(Box::new(guard));
         self
     }
 }

@@ -1,15 +1,22 @@
-//! Test fixture: a fake `mlxcel` engine for the supervision tests.
+//! Test fixture: a fake `mlxcel` engine for the supervision and idle-park tests.
 //!
-//! It answers `/health` with 200 for its first two probes, then 500s, and it
-//! ignores SIGTERM. That shape is what lets a test watch the front's watchdog
-//! declare the engine down, fail to stop it with SIGTERM, escalate to SIGKILL,
-//! and restart it.
+//! Default mode: it answers `/health` with 200 for its first two probes, then
+//! 500s, and it ignores SIGTERM. That shape is what lets a test watch the
+//! front's watchdog declare the engine down, fail to stop it with SIGTERM,
+//! escalate to SIGKILL, and restart it.
+//!
+//! Idle-park mode (`MLXCEL_STUB_HEALTH_OK=1`, `MLXCEL_STUB_IGNORE_SIGTERM=0`):
+//! `/health` stays 200 unless `MLXCEL_STUB_HEALTH_FILE` names a file whose
+//! contents are `fail`, and SIGTERM terminates the child normally. It also
+//! answers `/v1/models`, `/v1/chat/completions`, `/tokenize` and generic POST
+//! routes so the worker's generate/forward paths work end to end.
 //!
 //! It is a bin target rather than an example so `CARGO_BIN_EXE_<name>` names it
 //! for the integration tests. Nothing in the server path uses it.
 //!
-//! It writes its pid to `<temp>/mlxcel-stub-<port>.pid` so a test can prove the
-//! process is gone afterwards; the port is unique per test run.
+//! It writes its pid to `<temp>/mlxcel-stub-<port>.pid` and its argv to
+//! `<temp>/mlxcel-stub-<port>.args` so a test can prove the process lifecycle
+//! and the spawn flags.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -19,9 +26,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const HEALTH_OK: usize = 2;
 
 fn main() {
-    // The whole point of the fixture: a child that will not go quietly.
-    unsafe {
-        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    let ignore_sigterm = std::env::var("MLXCEL_STUB_IGNORE_SIGTERM")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if ignore_sigterm {
+        // The whole point of the wedge fixture: a child that will not go quietly.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
     }
 
     let mut port: u16 = 8996;
@@ -38,6 +50,13 @@ fn main() {
 
     let pid_file = std::env::temp_dir().join(format!("mlxcel-stub-{port}.pid"));
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let args_file = std::env::temp_dir().join(format!("mlxcel-stub-{port}.args"));
+    let _ = std::fs::write(&args_file, args.join("\n"));
+
+    let health_ok_mode = std::env::var("MLXCEL_STUB_HEALTH_OK")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let health_file = std::env::var("MLXCEL_STUB_HEALTH_FILE").ok();
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("the stub binds its port");
     let served = AtomicUsize::new(0);
@@ -45,29 +64,98 @@ fn main() {
         let Ok(mut stream) = stream else {
             continue;
         };
-        let mut buffer = [0u8; 1024];
-        let _ = stream.read(&mut buffer);
-        let request = String::from_utf8_lossy(&buffer);
-        let path = request.split_whitespace().nth(1).unwrap_or("/");
-        let (status, body) = match path {
+        let request = read_request(&mut stream);
+        let mut lines = request.lines();
+        let request_line = lines.next().unwrap_or("");
+        let method = request_line.split_whitespace().next().unwrap_or("GET");
+        let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+        let (status, content_type, body) = match path {
             "/health" => {
-                let n = served.fetch_add(1, Ordering::SeqCst);
-                if n < HEALTH_OK {
-                    ("200 OK", r#"{"status":"ok"}"#)
+                let ok = if health_ok_mode {
+                    match &health_file {
+                        Some(path) => std::fs::read_to_string(path)
+                            .map(|body| body.trim() != "fail")
+                            .unwrap_or(true),
+                        None => true,
+                    }
                 } else {
-                    ("500 Internal Server Error", r#"{"status":"error"}"#)
+                    served.fetch_add(1, Ordering::SeqCst) < HEALTH_OK
+                };
+                if ok {
+                    ("200 OK", "application/json", r#"{"status":"ok"}"#.to_owned())
+                } else {
+                    (
+                        "500 Internal Server Error",
+                        "application/json",
+                        r#"{"status":"error"}"#.to_owned(),
+                    )
                 }
             }
             "/v1/models" => (
                 "200 OK",
-                r#"{"data":[{"id":"test-model","meta":{"n_ctx":4096}}]}"#,
+                "application/json",
+                r#"{"data":[{"id":"test-model","meta":{"n_ctx":4096}}]}"#.to_owned(),
             ),
-            _ => ("404 Not Found", "{}"),
+            "/v1/chat/completions" => (
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_owned(),
+            ),
+            "/tokenize" => (
+                "200 OK",
+                "application/json",
+                r#"{"tokens":[1,2,3]}"#.to_owned(),
+            ),
+            _ if method == "POST" => (
+                "200 OK",
+                "application/json",
+                r#"{"ok":true}"#.to_owned(),
+            ),
+            _ => ("404 Not Found", "application/json", "{}".to_owned()),
         };
         let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(response.as_bytes());
     }
+}
+
+/// Read one HTTP request: headers plus any Content-Length body bytes.
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buffer.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            header_end = Some(position + 4);
+            let headers = String::from_utf8_lossy(&buffer[..position]);
+            for line in headers.lines() {
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buffer.len() >= end + content_length
+        {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
 }

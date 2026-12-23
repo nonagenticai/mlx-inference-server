@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
@@ -161,6 +161,11 @@ pub struct MlxcelConfig {
     pub watchdog_kill: Duration,
     /// Grace the engine gets on a process shutdown (its own drain, 30 s).
     pub stop_timeout: Duration,
+    /// When set, pass `--sleep-idle-seconds N` to the spawned engine so the
+    /// chat/vision batch worker unloads weights and caches when idle.
+    pub sleep_idle_secs: Option<u64>,
+    /// Front-side idle park for spawned children. Zero disables.
+    pub idle_park: Duration,
 }
 
 impl MlxcelConfig {
@@ -221,6 +226,8 @@ impl MlxcelConfig {
             tokenize_timeout: config.mlxcel_tokenize_timeout,
             watchdog_kill: config.mlxcel_watchdog_kill,
             stop_timeout: config.mlxcel_stop_timeout,
+            sleep_idle_secs: config.mlxcel_sleep_idle_secs,
+            idle_park: config.mlxcel_idle_park,
         })
     }
 
@@ -247,6 +254,8 @@ impl MlxcelConfig {
             tokenize_timeout: crate::config::DEFAULT_MLXCEL_TOKENIZE_TIMEOUT,
             watchdog_kill: Duration::from_millis(200),
             stop_timeout: Duration::from_secs(2),
+            sleep_idle_secs: None,
+            idle_park: Duration::ZERO,
         }
     }
 
@@ -255,6 +264,134 @@ impl MlxcelConfig {
         self.health_interval = interval;
         self.health_failures = failures;
         self
+    }
+}
+
+/// Front-side idle lifecycle of a spawned child.
+///
+/// While `Parked` the worker stays serviceable: `status()` remains `Up`,
+/// `/health` keeps answering with the configured model id and the supervisor
+/// waits for a wake instead of respawning. A request transitions
+/// `Parked -> Waking` and the supervisor reloads the child before the request
+/// is forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Normal operation; the child is supervised as before.
+    Running,
+    /// A park was requested; the supervisor is stopping the child.
+    Parking,
+    /// The child is stopped; the supervisor waits for a wake.
+    Parked,
+    /// A request woke the worker; the supervisor is spawning/loading.
+    Waking,
+}
+
+struct IdleInner {
+    phase: Phase,
+    in_flight: u64,
+    last_activity: Instant,
+}
+
+/// Shared in-flight/idle state plus a watch channel for lifecycle transitions.
+struct IdleState {
+    inner: Mutex<IdleInner>,
+    phase_tx: watch::Sender<Phase>,
+}
+
+impl IdleState {
+    fn new() -> Self {
+        let (phase_tx, _) = watch::channel(Phase::Running);
+        Self {
+            inner: Mutex::new(IdleInner {
+                phase: Phase::Running,
+                in_flight: 0,
+                last_activity: Instant::now(),
+            }),
+            phase_tx,
+        }
+    }
+
+    fn phase(&self) -> Phase {
+        lock(&self.inner).phase
+    }
+
+    fn transition(&self, from: Phase, to: Phase) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.phase != from {
+            return false;
+        }
+        inner.phase = to;
+        let _ = self.phase_tx.send(to);
+        true
+    }
+
+    /// Force the lifecycle back to `Running` (used when the supervisor is
+    /// ready, failed a wake, or is exiting).
+    fn mark_running(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.phase != Phase::Running {
+            inner.phase = Phase::Running;
+            let _ = self.phase_tx.send(Phase::Running);
+        }
+    }
+
+    fn touch(&self) {
+        lock(&self.inner).last_activity = Instant::now();
+    }
+
+    /// Account for one in-flight request. The guard drops when the request
+    /// finishes (or its stream is dropped), restarting the idle window.
+    fn enter(self: &Arc<Self>) -> RequestGuard {
+        let mut inner = lock(&self.inner);
+        inner.in_flight += 1;
+        inner.last_activity = Instant::now();
+        drop(inner);
+        RequestGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// Transition `Running -> Parking` only when no request is in flight and
+    /// the idle window has elapsed. Atomic with `enter`, so an arriving
+    /// request either counts as in-flight or sees `Parking` and waits to wake.
+    fn try_begin_park(&self, window: Duration) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.phase != Phase::Running || inner.in_flight != 0 {
+            return false;
+        }
+        if inner.last_activity.elapsed() < window {
+            return false;
+        }
+        inner.phase = Phase::Parking;
+        let _ = self.phase_tx.send(Phase::Parking);
+        true
+    }
+
+    /// Short poll bound while waiting for the idle window to close.
+    fn idle_poll(&self, window: Duration) -> Duration {
+        const POLL: Duration = Duration::from_millis(50);
+        let inner = lock(&self.inner);
+        if inner.phase != Phase::Running || inner.in_flight != 0 {
+            return POLL;
+        }
+        let elapsed = inner.last_activity.elapsed();
+        if elapsed >= window {
+            return Duration::ZERO;
+        }
+        (window - elapsed).min(POLL)
+    }
+}
+
+/// Decrements the in-flight count and restarts the idle window on drop.
+struct RequestGuard {
+    state: Arc<IdleState>,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.state.inner);
+        inner.in_flight = inner.in_flight.saturating_sub(1);
+        inner.last_activity = Instant::now();
     }
 }
 
@@ -290,14 +427,23 @@ pub struct MlxcelWorker {
     cancel: Arc<CancelRegistry>,
     next_id: AtomicU64,
     shutdown: Arc<AtomicBool>,
+    /// In-flight count and idle lifecycle for front-side parking.
+    idle: Arc<IdleState>,
+    /// Serializes wake-ups so concurrent requests wait on one reload.
+    wake_lock: AsyncMutex<()>,
 }
 
 /// Signal the supervisor's completion on every return path.
-struct DoneGuard(Arc<Notify>);
+struct DoneGuard {
+    done: Arc<Notify>,
+    idle: Arc<IdleState>,
+}
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        self.0.notify_one();
+        // Never leave a wake waiter stuck in `Waking` if supervision exits.
+        self.idle.mark_running();
+        self.done.notify_one();
     }
 }
 
@@ -340,9 +486,14 @@ impl MlxcelWorker {
             }),
             next_id: AtomicU64::new(1),
             shutdown: Arc::new(AtomicBool::new(false)),
+            idle: Arc::new(IdleState::new()),
+            wake_lock: AsyncMutex::new(()),
         });
         if worker.cfg.spawn {
             Self::spawn_supervisor(&worker);
+            if !worker.cfg.idle_park.is_zero() {
+                Self::spawn_idle_task(&worker);
+            }
         }
         // An externally managed engine is never assumed up: the monitor is what
         // turns `Connecting` into `Up` once it actually answers, and what keeps
@@ -440,14 +591,112 @@ impl MlxcelWorker {
         }
     }
 
+    /// Watch for an idle spawned child and park it (stop and hold) once the
+    /// configured window has elapsed with no in-flight request.
+    fn spawn_idle_task(worker: &Arc<Self>) {
+        let weak: Weak<Self> = Arc::downgrade(worker);
+        tokio::spawn(async move {
+            loop {
+                let Some(worker) = weak.upgrade() else {
+                    return;
+                };
+                if worker.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let window = worker.cfg.idle_park;
+                let phase = worker.idle.phase();
+                if phase != Phase::Running {
+                    // Wait for a lifecycle change (wake/park completes) or a
+                    // small timeout so shutdown is noticed while parked.
+                    let mut rx = worker.idle.phase_tx.subscribe();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        rx.wait_for(|p| *p != phase),
+                    )
+                    .await;
+                    continue;
+                }
+                if worker.status().is_up() && worker.idle.try_begin_park(window) {
+                    tracing::info!(
+                        idle_secs = window.as_secs_f64(),
+                        "mlxcel sidecar idle; parking the child"
+                    );
+                    worker.request_child_stop();
+                    continue;
+                }
+                tokio::time::sleep(worker.idle.idle_poll(window)).await;
+            }
+        });
+    }
+
+    /// Make sure a spawned child is running before a GPU request is sent.
+    ///
+    /// In `Parked` this wakes the supervisor and waits for readiness, bounded
+    /// by `MLXCEL_READY_TIMEOUT_SECS`; concurrent callers serialize on
+    /// `wake_lock`, so they wait for the same reload instead of racing or
+    /// failing with 503. With parking disabled this is a no-op and the caller
+    /// keeps its existing status check.
+    async fn ensure_awake(&self) -> Result<(), WorkerError> {
+        if !self.cfg.spawn || self.cfg.idle_park.is_zero() {
+            return Ok(());
+        }
+        let _serial = self.wake_lock.lock().await;
+        loop {
+            match self.idle.phase() {
+                Phase::Running => {
+                    if self.status().is_up() {
+                        return Ok(());
+                    }
+                    return Err(WorkerError::Unavailable(self.status_note()));
+                }
+                Phase::Parking => {
+                    // A request arrived while the child was still stopping:
+                    // wait for the park to complete, then wake it.
+                    let mut rx = self.idle.phase_tx.subscribe();
+                    let _ = rx.wait_for(|p| *p != Phase::Parking).await;
+                }
+                Phase::Parked => {
+                    if !self.idle.transition(Phase::Parked, Phase::Waking) {
+                        continue;
+                    }
+                    tracing::info!("mlxcel sidecar woken from idle park; reloading");
+                    return self.await_wake().await;
+                }
+                Phase::Waking => return self.await_wake().await,
+            }
+        }
+    }
+
+    async fn await_wake(&self) -> Result<(), WorkerError> {
+        let mut rx = self.idle.phase_tx.subscribe();
+        let wait = rx.wait_for(|p| *p == Phase::Running);
+        match tokio::time::timeout(self.cfg.ready_timeout, wait).await {
+            Ok(Ok(_)) => {
+                if self.status().is_up() {
+                    Ok(())
+                } else {
+                    Err(WorkerError::Unavailable(self.status_note()))
+                }
+            }
+            Ok(Err(_)) => Err(WorkerError::Unavailable(
+                "mlxcel wake-up channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Unavailable(format!(
+                "mlxcel sidecar did not become ready within {:?} after waking from idle park",
+                self.cfg.ready_timeout
+            ))),
+        }
+    }
+
     fn spawn_supervisor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
         let done = Arc::clone(&worker.done);
+        let idle = Arc::clone(&worker.idle);
         tokio::spawn(async move {
             // `shutdown_and_wait` waits on this, not on the pid: a supervisor
             // between children has no pid, and returning early there would
             // orphan the child it is about to own.
-            let _done = DoneGuard(done);
+            let _done = DoneGuard { done, idle };
             let mut backoff = Duration::from_millis(250);
             let mut startup_failures: u32 = 0;
             let mut port_conflicts: u32 = 0;
@@ -456,7 +705,25 @@ impl MlxcelWorker {
                     return;
                 };
                 if worker.shutdown.load(Ordering::SeqCst) {
+                    if worker.idle.phase() == Phase::Parked {
+                        worker.set_status(WorkerStatus::Down {
+                            since: SystemTime::now(),
+                            reason: "supervision shutting down while parked".to_owned(),
+                        });
+                    }
                     return;
+                }
+                // Parked: the child is already stopped and the worker stays
+                // serviceable. Hold here without respawning until a request
+                // transitions `Parked -> Waking` (or shutdown arrives).
+                if worker.idle.phase() == Phase::Parked {
+                    let mut rx = worker.idle.phase_tx.subscribe();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        rx.wait_for(|p| *p != Phase::Parked),
+                    )
+                    .await;
+                    continue;
                 }
                 // mlxcel loads the checkpoint *before* it binds, so spawning
                 // into a busy port costs a full 22.8 GB load per retry. Wait
@@ -474,6 +741,7 @@ impl MlxcelWorker {
                             "waiting for the sidecar port"
                         );
                     }
+                    worker.idle.mark_running();
                     if port_conflicts >= MAX_PORT_CONFLICTS {
                         tracing::error!(
                             %reason,
@@ -494,6 +762,7 @@ impl MlxcelWorker {
                             since: SystemTime::now(),
                             reason: err.to_string(),
                         });
+                        worker.idle.mark_running();
                         if startup_failures >= MAX_STARTUP_FAILURES {
                             tracing::error!(
                                 failures = startup_failures,
@@ -512,6 +781,7 @@ impl MlxcelWorker {
                         // Gone before it could be registered: the next loop
                         // iteration's spawn attempt reports it.
                         startup_failures += 1;
+                        worker.idle.mark_running();
                         if startup_failures >= MAX_STARTUP_FAILURES {
                             return;
                         }
@@ -573,6 +843,8 @@ impl MlxcelWorker {
                     Startup::Ready => {
                         startup_failures = 0;
                         worker.set_status(WorkerStatus::Up);
+                        worker.idle.mark_running();
+                        worker.idle.touch();
                         tracing::info!(port = worker.cfg.port, "mlxcel sidecar ready");
                         backoff = Duration::from_millis(250);
                         let requested = loop {
@@ -588,6 +860,19 @@ impl MlxcelWorker {
                         // Retire the child before anything that can block, so a
                         // `/health` reader never sees a pid that is gone.
                         worker.clear_child();
+                        let parking = !worker.shutdown.load(Ordering::SeqCst)
+                            && worker.idle.phase() == Phase::Parking;
+                        if parking {
+                            // Idle park: stop the child but keep the worker Up
+                            // and serviceable; the supervisor holds in `Parked`
+                            // until a request wakes it.
+                            if requested.is_none() {
+                                stop_child(&mut child, worker.stop_grace()).await;
+                            }
+                            worker.idle.transition(Phase::Parking, Phase::Parked);
+                            tracing::info!(port = worker.cfg.port, "mlxcel sidecar parked");
+                            continue;
+                        }
                         match requested {
                             Some(status) => {
                                 worker.set_status(WorkerStatus::Down {
@@ -615,6 +900,7 @@ impl MlxcelWorker {
                             since: SystemTime::now(),
                             reason: format!("mlxcel sidecar exited during startup: {status:?}"),
                         });
+                        worker.idle.mark_running();
                         tracing::warn!(
                             ?status,
                             failures = startup_failures,
@@ -639,6 +925,7 @@ impl MlxcelWorker {
                             since: SystemTime::now(),
                             reason: err.to_string(),
                         });
+                        worker.idle.mark_running();
                         tracing::warn!(
                             error = %err,
                             failures = startup_failures,
@@ -656,6 +943,13 @@ impl MlxcelWorker {
                         worker.clear_child();
                         let grace = worker.stop_grace();
                         stop_child(&mut child, grace).await;
+                        let parking = !worker.shutdown.load(Ordering::SeqCst)
+                            && worker.idle.phase() == Phase::Parking;
+                        if parking {
+                            worker.idle.transition(Phase::Parking, Phase::Parked);
+                            tracing::info!(port = worker.cfg.port, "mlxcel sidecar parked");
+                            continue;
+                        }
                         worker.set_status(WorkerStatus::Down {
                             since: SystemTime::now(),
                             reason: "supervision stopped the sidecar during startup".to_owned(),
@@ -694,8 +988,24 @@ impl MlxcelWorker {
                 if worker.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
+                if worker.idle.phase() != Phase::Running {
+                    // Parked/parking/waking owns the child's lifecycle: a
+                    // stopped child is intentional and must not be declared
+                    // Down or restarted by the health watchdog.
+                    failures = 0;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
                 let was_up = worker.status().is_up();
-                match worker.ping().await {
+                let ping = worker.ping().await;
+                if worker.idle.phase() != Phase::Running {
+                    // A park started while the probe was in flight; ignore its
+                    // outcome and let the idle transition own the state.
+                    failures = 0;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                match ping {
                     Ok(()) => {
                         failures = 0;
                         if !was_up && !worker.cfg.spawn {
@@ -812,6 +1122,9 @@ impl MlxcelWorker {
         if let Some(model) = &self.cfg.image_model {
             command.arg("--image-model").arg(model);
         }
+        if let Some(secs) = self.cfg.sleep_idle_secs {
+            command.arg("--sleep-idle-seconds").arg(secs.to_string());
+        }
         command.spawn().map_err(|err| {
             WorkerError::Unavailable(format!("failed to spawn {}: {err}", self.cfg.bin.display()))
         })
@@ -923,6 +1236,8 @@ impl Worker for MlxcelWorker {
         capability: Capability,
         request: EngineRequest,
     ) -> Result<EngineResponse, WorkerError> {
+        let _in_flight = self.idle.enter();
+        self.ensure_awake().await?;
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
@@ -972,6 +1287,12 @@ impl Worker for MlxcelWorker {
     }
 
     async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+        // While parked the child is stopped on purpose; report the configured
+        // model id so `/health` stays healthy and callers keep sending traffic
+        // that wakes the worker.
+        if matches!(self.idle.phase(), Phase::Parking | Phase::Parked) {
+            return Ok(vec![self.model_record(None)]);
+        }
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
@@ -997,6 +1318,8 @@ impl Worker for MlxcelWorker {
     }
 
     async fn generate(&self, req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+        let in_flight = self.idle.enter();
+        self.ensure_awake().await?;
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
@@ -1038,7 +1361,7 @@ impl Worker for MlxcelWorker {
             lock(&self.cancel.in_flight).remove(&id);
         }
 
-        Ok(GenerateStream::new(id, Some(self.cancel_handle()), rx))
+        Ok(GenerateStream::new(id, Some(self.cancel_handle()), rx).with_idle_guard(in_flight))
     }
 
     async fn ping(&self) -> Result<(), WorkerError> {
@@ -1046,6 +1369,15 @@ impl Worker for MlxcelWorker {
     }
 
     async fn tokenize(&self, content: &str) -> Result<usize, WorkerError> {
+        let _in_flight = self.idle.enter();
+        // Tokenize is a metadata call and is not wrapped by the GPU lock, so
+        // it must not trigger a model reload; while parked it answers as an
+        // unavailable engine (the next generate/forward wakes the child).
+        if !matches!(self.idle.phase(), Phase::Running) {
+            return Err(WorkerError::Unavailable(
+                "mlxcel sidecar is parked or waking".to_owned(),
+            ));
+        }
         if !self.status().is_up() {
             return Err(WorkerError::Unavailable(self.status_note()));
         }
@@ -1615,6 +1947,23 @@ mod tests {
         assert_eq!(cfg.image_model.as_deref(), Some("/models/moss-compact"));
         assert_eq!(cfg.model_id, "/models/moss-compact");
         assert_eq!(cfg.capabilities, vec![Capability::Image]);
+    }
+
+    #[test]
+    fn idle_knobs_flow_from_config_into_the_worker_config() {
+        let cfg = MlxcelConfig::from_config(&config_with(&[
+            ("MODELS", "mlx-community/Qwen3-4B"),
+            ("MLXCEL_SLEEP_IDLE_SECS", "42"),
+            ("MLXCEL_IDLE_PARK_SECS", "90"),
+        ]))
+        .expect("mlxcel config");
+        assert_eq!(cfg.sleep_idle_secs, Some(42));
+        assert_eq!(cfg.idle_park, Duration::from_secs(90));
+
+        let cfg =
+            MlxcelConfig::from_config(&config_with(&[("MODELS", "m")])).expect("mlxcel config");
+        assert_eq!(cfg.sleep_idle_secs, None);
+        assert_eq!(cfg.idle_park, Duration::ZERO);
     }
 
     #[test]
