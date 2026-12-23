@@ -202,6 +202,14 @@ pub struct Config {
     /// `MLXCEL_SPEECH_TIMEOUT_SECS`: per-request budget for one forwarded
     /// speech synthesis call.
     pub mlxcel_speech_timeout: Duration,
+    /// `MLXCEL_SLEEP_IDLE_SECS`: when set, the spawned engine is passed
+    /// `--sleep-idle-seconds N` so the chat/vision batch worker unloads its
+    /// weights and caches after N idle seconds and reloads on the next request.
+    pub mlxcel_sleep_idle_secs: Option<u64>,
+    /// `MLXCEL_IDLE_PARK_SECS`: front-side idle park for spawned children.
+    /// After this many seconds with no in-flight request the child is stopped
+    /// and respawned on the next `generate`/`forward`; `0` disables.
+    pub mlxcel_idle_park: Duration,
 }
 
 impl Config {
@@ -351,6 +359,25 @@ impl Config {
             }
             timeout
         };
+        let mlxcel_sleep_idle_secs = match raw_non_empty(env, "MLXCEL_SLEEP_IDLE_SECS") {
+            Some(raw) => {
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| ConfigError::InvalidSeconds {
+                        key: "MLXCEL_SLEEP_IDLE_SECS",
+                        value: raw.to_owned(),
+                    })?;
+                if secs == 0 {
+                    return Err(ConfigError::InvalidSeconds {
+                        key: "MLXCEL_SLEEP_IDLE_SECS",
+                        value: raw.to_owned(),
+                    });
+                }
+                Some(secs)
+            }
+            None => None,
+        };
+        let mlxcel_idle_park = parse_seconds(env, "MLXCEL_IDLE_PARK_SECS", Duration::ZERO)?;
         let tts_provider = raw_non_empty(env, "TTS_PROVIDER")
             .map(|raw| raw.trim().to_owned())
             .unwrap_or_else(|| DEFAULT_TTS_PROVIDER.to_owned());
@@ -450,6 +477,8 @@ impl Config {
             tts_accepted_providers,
             tts_engine_max_chars,
             mlxcel_speech_timeout,
+            mlxcel_sleep_idle_secs,
+            mlxcel_idle_park,
         })
     }
 
@@ -773,6 +802,8 @@ mod tests {
         assert_eq!(cfg.tts_accepted_providers, vec!["kokoro"]);
         assert_eq!(cfg.tts_engine_max_chars, DEFAULT_TTS_ENGINE_MAX_CHARS);
         assert_eq!(cfg.mlxcel_speech_timeout, DEFAULT_MLXCEL_SPEECH_TIMEOUT);
+        assert_eq!(cfg.mlxcel_sleep_idle_secs, None);
+        assert_eq!(cfg.mlxcel_idle_park, Duration::ZERO);
 
         let cfg = Config::from_env(&env(&[
             ("TTS_PROVIDER", "qwen3-tts"),
@@ -988,6 +1019,36 @@ mod tests {
             Some("/models/minicpm5-15b-a2.5b-mlx")
         );
         assert_eq!(cfg.mlxcel_capabilities, vec![Capability::Chat]);
+    }
+
+    #[test]
+    fn idle_unload_knobs_parse_and_validate() {
+        let cfg = Config::from_env(&env(&[
+            ("MLXCEL_SLEEP_IDLE_SECS", "300"),
+            ("MLXCEL_IDLE_PARK_SECS", "600"),
+        ]))
+        .expect("valid");
+        assert_eq!(cfg.mlxcel_sleep_idle_secs, Some(300));
+        assert_eq!(cfg.mlxcel_idle_park, Duration::from_secs(600));
+
+        // Park accepts 0 as "disabled"; sleep-idle does not take 0 because it
+        // is only forwarded to the engine when the operator asked for it.
+        let cfg = Config::from_env(&env(&[("MLXCEL_IDLE_PARK_SECS", "0")])).expect("valid");
+        assert_eq!(cfg.mlxcel_idle_park, Duration::ZERO);
+        for (key, value) in [
+            ("MLXCEL_SLEEP_IDLE_SECS", "0"),
+            ("MLXCEL_SLEEP_IDLE_SECS", "soon"),
+            ("MLXCEL_IDLE_PARK_SECS", "-1"),
+            ("MLXCEL_IDLE_PARK_SECS", "later"),
+        ] {
+            assert_eq!(
+                Config::from_env(&env(&[(key, value)])).unwrap_err(),
+                ConfigError::InvalidSeconds {
+                    key,
+                    value: value.to_owned()
+                }
+            );
+        }
     }
 
     #[test]
