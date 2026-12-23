@@ -228,6 +228,9 @@ fn speech_content_type(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Encode one engine request from the caller's template, replacing only `input`.
+// The error variant is an already-built HTTP response: same convention as
+// `synthesize`/`call`.
+#[allow(clippy::result_large_err)]
 pub(crate) fn speech_engine_request(
     base: &Value,
     input: &str,
@@ -245,6 +248,9 @@ pub(crate) fn speech_engine_request(
 }
 
 /// Plan a single input under `segmentation` (used by `/v1/audio/speech`).
+// The error variant is an already-built HTTP response: same convention as
+// `synthesize`/`call`.
+#[allow(clippy::result_large_err)]
 pub(crate) fn plan_single_speech(
     base: &Value,
     input: &str,

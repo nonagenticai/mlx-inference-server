@@ -29,7 +29,7 @@ pub struct AnthropicError {
     pub error_type: &'static str,
     pub message: String,
     /// Optional `Retry-After` hint, carried through from an [`ApiError`].
-    pub retry_after_secs: Option<u64>,
+    pub retry_after_secs: Option<u32>,
 }
 
 impl AnthropicError {
@@ -43,9 +43,9 @@ impl AnthropicError {
         }
     }
 
-    /// Attach a `Retry-After` hint in whole seconds.
+    /// Attach a `Retry-After` hint in whole seconds (clamped to `u32::MAX`).
     pub fn with_retry_after_secs(mut self, seconds: u64) -> Self {
-        self.retry_after_secs = Some(seconds);
+        self.retry_after_secs = Some(u32::try_from(seconds).unwrap_or(u32::MAX));
         self
     }
 
@@ -109,7 +109,7 @@ impl IntoResponse for AnthropicError {
         if let Some(seconds) = retry_after {
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+                .insert(header::RETRY_AFTER, HeaderValue::from(u64::from(seconds)));
         }
         response
     }

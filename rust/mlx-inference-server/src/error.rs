@@ -41,7 +41,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub body: ErrorBody,
     /// Optional `Retry-After` hint (whole seconds) rendered as an HTTP header.
-    pub retry_after_secs: Option<u64>,
+    pub retry_after_secs: Option<u32>,
 }
 
 impl ApiError {
@@ -121,9 +121,9 @@ impl ApiError {
         self
     }
 
-    /// Attach a `Retry-After` hint in whole seconds.
+    /// Attach a `Retry-After` hint in whole seconds (clamped to `u32::MAX`).
     pub fn with_retry_after_secs(mut self, seconds: u64) -> Self {
-        self.retry_after_secs = Some(seconds);
+        self.retry_after_secs = Some(u32::try_from(seconds).unwrap_or(u32::MAX));
         self
     }
 
@@ -146,7 +146,7 @@ impl IntoResponse for ApiError {
         if let Some(seconds) = self.retry_after_secs {
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+                .insert(header::RETRY_AFTER, HeaderValue::from(u64::from(seconds)));
         }
         response
     }

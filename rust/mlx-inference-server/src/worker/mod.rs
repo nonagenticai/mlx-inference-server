@@ -383,17 +383,17 @@ impl Drop for GenerateStream {
         // A cancelled stream must not release the cross-process GPU lock (or
         // the idle-park guard) until the engine-facing task has actually
         // stopped. The task signals completion when it exits or is aborted.
-        if !self.terminated && self.cancel_target.is_some() {
-            if let Some(completion) = self.completion.take() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = completion.await;
-                        drop(gpu);
-                        drop(idle);
-                    });
-                    return;
-                }
-            }
+        if !self.terminated
+            && self.cancel_target.is_some()
+            && let Some(completion) = self.completion.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = completion.await;
+                drop(gpu);
+                drop(idle);
+            });
+            return;
         }
         drop(gpu);
         drop(idle);
