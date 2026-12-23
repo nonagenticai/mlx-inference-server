@@ -37,9 +37,11 @@ pub const DEFAULT_MLXCEL_READY_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default gap between engine health probes once the engine has answered.
 ///
-/// The probe is cheap (`/health` reads atomics in the engine) and never waits on
-/// a generation, so a busy engine still answers; 15 s keeps a wedged engine from
-/// holding a dead status for long without adding meaningful traffic.
+/// `/health` reads atomics in the engine and, on a chat host, a healthy answer is
+/// followed by the cheap `/props` snapshot (which does not wake a sleeping
+/// engine); neither waits on a generation, so a busy engine still answers. 15 s
+/// keeps a wedged or failed-reload engine from holding a dead status for long
+/// without adding meaningful traffic.
 pub const DEFAULT_MLXCEL_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 /// Consecutive failed probes before the engine is declared down.
 pub const DEFAULT_MLXCEL_HEALTH_FAILURES: u32 = 3;
@@ -165,7 +167,9 @@ pub struct Config {
     /// answering. `0` disables the monitor.
     pub mlxcel_health_interval: Duration,
     /// `MLXCEL_HEALTH_FAILURES`: consecutive failed probes before the engine is
-    /// declared down and (when spawned) restarted.
+    /// declared down and (when spawned) restarted. On a chat host a `/props`
+    /// report of `capabilities.generation: false` while awake counts as a
+    /// failed probe (failed sleep-wake reload zombie).
     pub mlxcel_health_failures: u32,
     /// `SHUTDOWN_GRACE_SECS`: how long in-flight HTTP responses may finish after
     /// a termination signal. `0` stops at once.
