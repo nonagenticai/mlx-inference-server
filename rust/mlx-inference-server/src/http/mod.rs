@@ -35,6 +35,7 @@ use crate::audio::premaster::{FfmpegMasterer, Masterer};
 use crate::auth::{AnthropicApiKey, ApiKey, JwtAuth, api_key_layer, jwt_layer};
 use crate::capability::Capability;
 use crate::config::Config;
+use crate::gpu_lock::GpuLock;
 use crate::licence::{LicenceConfig, LicenceGate};
 use crate::logging;
 use crate::media_gateway::max_chat_body_bytes;
@@ -76,6 +77,12 @@ impl AppState {
         worker: Arc<dyn Worker>,
         masterer: Arc<dyn Masterer>,
     ) -> Self {
+        // Every GPU-bound worker call is serialized across co-resident MLX
+        // services that name the same `GPU_LOCK_FILE` (disabled when unset).
+        let worker: Arc<dyn Worker> = Arc::new(crate::worker::GpuLockedWorker::new(
+            worker,
+            GpuLock::from_env(),
+        ));
         Self {
             licence: Arc::new(LicenceGate::new(
                 LicenceConfig::from_env().unwrap_or_else(LicenceConfig::disabled),
