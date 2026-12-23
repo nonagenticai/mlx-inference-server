@@ -1098,9 +1098,9 @@ impl MlxcelWorker {
     /// wedge the worker forever.
     fn spawn_monitor(worker: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(worker);
+        let mut shutdown_rx = worker.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut failures: u32 = 0;
-            let mut shutdown_rx = worker.shutdown_tx.subscribe();
             loop {
                 let Some(worker) = weak.upgrade() else {
                     return;
