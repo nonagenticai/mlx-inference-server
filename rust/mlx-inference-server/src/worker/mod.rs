@@ -23,6 +23,7 @@ use tokio_stream::Stream;
 
 use crate::capability::Capability;
 use crate::error::ApiError;
+use crate::gpu_lock::{GpuLock, GpuLockGuard};
 
 /// The field a delta token belongs to.
 ///
@@ -217,6 +218,9 @@ pub struct GenerateStream {
     rx: mpsc::Receiver<WorkerEvent>,
     terminated: bool,
     cancelled: AtomicBool,
+    /// Cross-process GPU lock held until this stream is dropped. `None` when
+    /// the host has not configured a shared lock file.
+    _gpu_guard: Option<GpuLockGuard>,
 }
 
 impl GenerateStream {
@@ -231,6 +235,7 @@ impl GenerateStream {
             rx,
             terminated: false,
             cancelled: AtomicBool::new(false),
+            _gpu_guard: None,
         }
     }
 
@@ -266,6 +271,12 @@ impl GenerateStream {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Keep `guard` alive for as long as this stream is held.
+    pub fn with_gpu_guard(mut self, guard: GpuLockGuard) -> Self {
+        self._gpu_guard = Some(guard);
+        self
     }
 }
 
@@ -352,6 +363,70 @@ pub trait Worker: Send + Sync {
     fn status(&self) -> WorkerStatus;
 }
 
+/// A [`Worker`] that holds the host-wide GPU lock around every GPU request.
+///
+/// `generate` moves the guard into the returned [`GenerateStream`], so a
+/// streaming chat response keeps the lock until the body ends; `forward`
+/// returns a buffered response and the guard lives until that call returns.
+/// Metadata calls (`models`, `tokenize`, `ping`, `status`) stay lock-free.
+pub struct GpuLockedWorker {
+    inner: Arc<dyn Worker>,
+    lock: GpuLock,
+}
+
+impl GpuLockedWorker {
+    pub fn new(inner: Arc<dyn Worker>, lock: GpuLock) -> Self {
+        Self { inner, lock }
+    }
+}
+
+#[async_trait]
+impl Worker for GpuLockedWorker {
+    async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+        self.inner.models().await
+    }
+
+    async fn generate(&self, req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+        let guard = match self.lock.acquire().await {
+            Ok(guard) => guard,
+            Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
+        };
+        let stream = self.inner.generate(req).await?;
+        Ok(match guard {
+            Some(guard) => stream.with_gpu_guard(guard),
+            None => stream,
+        })
+    }
+
+    fn capabilities(&self) -> &[Capability] {
+        self.inner.capabilities()
+    }
+
+    async fn forward(
+        &self,
+        capability: Capability,
+        request: EngineRequest,
+    ) -> Result<EngineResponse, WorkerError> {
+        let _guard = match self.lock.acquire().await {
+            Ok(guard) => guard,
+            Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
+        };
+        self.inner.forward(capability, request).await
+    }
+
+    async fn tokenize(&self, content: &str) -> Result<usize, WorkerError> {
+        self.inner.tokenize(content).await
+    }
+
+    async fn ping(&self) -> Result<(), WorkerError> {
+        self.inner.ping().await
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +471,139 @@ mod tests {
         let minimal: ModelRecord = serde_json::from_value(json!({"id": "m"})).expect("parses");
         assert_eq!(minimal.object, "model");
         assert_eq!(minimal.max_context_length, None);
+    }
+}
+
+#[cfg(test)]
+mod gpu_lock_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct SlowWorker {
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl SlowWorker {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Worker for SlowWorker {
+        async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+            Ok(Vec::new())
+        }
+
+        async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(GenerateStream::from_events([WorkerEvent::Done {
+                finish_reason: "stop".to_owned(),
+                usage: serde_json::json!({}),
+                peak_memory_gb: None,
+            }]))
+        }
+
+        async fn forward(
+            &self,
+            _capability: Capability,
+            _request: EngineRequest,
+        ) -> Result<EngineResponse, WorkerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(EngineResponse {
+                status: 200,
+                content_type: None,
+                body: Bytes::new(),
+            })
+        }
+
+        async fn ping(&self) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn status(&self) -> WorkerStatus {
+            WorkerStatus::Up
+        }
+    }
+
+    fn request() -> GenerateRequest {
+        GenerateRequest {
+            model: None,
+            messages: Vec::new(),
+            params: GenerateParams::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_forwards_serialize_on_the_shared_lock_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let inner = Arc::new(SlowWorker::new());
+        let worker = Arc::new(GpuLockedWorker::new(
+            inner.clone(),
+            GpuLock::new(&path, Duration::from_secs(2)),
+        ));
+        let (a, b) = tokio::join!(
+            worker.forward(
+                Capability::Embedding,
+                EngineRequest {
+                    content_type: None,
+                    body: Bytes::new()
+                }
+            ),
+            worker.forward(
+                Capability::Embedding,
+                EngineRequest {
+                    content_type: None,
+                    body: Bytes::new()
+                }
+            ),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            inner.peak.load(Ordering::SeqCst),
+            1,
+            "only one GPU request at a time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_generation_stream_keeps_the_lock_until_it_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let inner = Arc::new(SlowWorker::new());
+        let worker = Arc::new(GpuLockedWorker::new(
+            inner.clone(),
+            GpuLock::new(&path, Duration::from_secs(2)),
+        ));
+        let first = worker.generate(request()).await.expect("first generation");
+        let w = Arc::clone(&worker);
+        let second = tokio::spawn(async move { w.generate(request()).await });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            1,
+            "second waits on the stream's lock"
+        );
+        drop(first);
+        let second = second.await.expect("join").expect("second generation");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        drop(second);
     }
 }

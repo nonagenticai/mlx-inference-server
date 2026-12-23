@@ -175,6 +175,8 @@ Everything is environment. The launcher sets the first block for local use.
 | `TTS_ACCEPTED_PROVIDERS` | served provider only | Extra provider names callers may send, e.g. `kokoro` while serving `qwen3-tts` |
 | `TTS_ENGINE_MAX_CHARS` | `4096` | Per-call character ceiling the speech engine accepts; longer requests are chunked |
 | `ADMISSION_WAIT_SECS` | `60` | Queue budget for the single generation slot; `0` rejects at once |
+| `GPU_LOCK_FILE` | unset | Shared advisory lock file. When set, every generation and forwarded capability request holds an exclusive `flock` on it for the GPU work, serializing co-resident MLX services that name the same file. Unset disables. |
+| `GPU_LOCK_WAIT_SECS` | `300` | Bounded wait for `GPU_LOCK_FILE` before the request fails with 503; `0` tries once |
 | `STATIC_DIR` | `static` | Directory holding `index.html` |
 | `PDFTOPPM_BIN` | `pdftoppm` | PDF rasteriser for `/v1/ocr` |
 | `OCR_MAX_PAGES` | `500` | Pages one `/v1/ocr` request may OCR (matches `STRATA_INGEST_MAX_PDF_PAGES`) |
