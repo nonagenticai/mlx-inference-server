@@ -371,6 +371,16 @@ pub trait Worker: Send + Sync {
     }
     async fn ping(&self) -> Result<(), WorkerError>;
     fn status(&self) -> WorkerStatus;
+    /// Hold this worker's in-flight accounting until the returned guard drops.
+    ///
+    /// A worker with an idle lifecycle (front-side idle park) returns a guard
+    /// that counts as an active request, so a caller that waits before
+    /// reaching `generate`/`forward` — [`GpuLockedWorker`] waiting on the
+    /// cross-process GPU lock — cannot have the engine parked underneath it.
+    /// Workers without an idle lifecycle return `None`.
+    fn in_flight_guard(&self) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
 }
 
 /// A [`Worker`] that holds the host-wide GPU lock around every GPU request.
@@ -379,6 +389,11 @@ pub trait Worker: Send + Sync {
 /// streaming chat response keeps the lock until the body ends; `forward`
 /// returns a buffered response and the guard lives until that call returns.
 /// Metadata calls (`models`, `tokenize`, `ping`, `status`) stay lock-free.
+///
+/// The inner worker's in-flight guard is entered *before* waiting on the GPU
+/// lock: a request queued behind another service's GPU job is still an active
+/// request, so an idle park cannot stop the child while it waits and force a
+/// cold respawn under the lock when the lock arrives.
 pub struct GpuLockedWorker {
     inner: Arc<dyn Worker>,
     lock: GpuLock,
@@ -397,6 +412,7 @@ impl Worker for GpuLockedWorker {
     }
 
     async fn generate(&self, req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+        let _in_flight = self.inner.in_flight_guard();
         let guard = match self.lock.acquire().await {
             Ok(guard) => guard,
             Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
@@ -417,6 +433,7 @@ impl Worker for GpuLockedWorker {
         capability: Capability,
         request: EngineRequest,
     ) -> Result<EngineResponse, WorkerError> {
+        let _in_flight = self.inner.in_flight_guard();
         let _guard = match self.lock.acquire().await {
             Ok(guard) => guard,
             Err(err) => return Err(WorkerError::Unavailable(err.to_string())),
