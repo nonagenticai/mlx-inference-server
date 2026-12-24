@@ -139,15 +139,21 @@ pub async fn connect_from_env() -> Result<Option<Jobs>, String> {
     let mut timeouts = HashMap::new();
     timeouts.insert(
         KIND_OCR.to_owned(),
-        env_secs("JOBS_TIMEOUT_OCR_SECS", DEFAULT_TIMEOUT_OCR_SECS),
+        Duration::from_secs(env_secs("JOBS_TIMEOUT_OCR_SECS", DEFAULT_TIMEOUT_OCR_SECS)),
     );
     timeouts.insert(
         KIND_IMAGE.to_owned(),
-        env_secs("JOBS_TIMEOUT_IMAGE_SECS", DEFAULT_TIMEOUT_IMAGE_SECS),
+        Duration::from_secs(env_secs(
+            "JOBS_TIMEOUT_IMAGE_SECS",
+            DEFAULT_TIMEOUT_IMAGE_SECS,
+        )),
     );
     timeouts.insert(
         KIND_SPEECH.to_owned(),
-        env_secs("JOBS_TIMEOUT_SPEECH_SECS", DEFAULT_TIMEOUT_SPEECH_SECS),
+        Duration::from_secs(env_secs(
+            "JOBS_TIMEOUT_SPEECH_SECS",
+            DEFAULT_TIMEOUT_SPEECH_SECS,
+        )),
     );
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -199,12 +205,10 @@ impl Jobs {
     }
 
     pub fn timeout_for(&self, kind: &str) -> Duration {
-        let secs = self
-            .timeouts
+        self.timeouts
             .get(kind)
             .copied()
-            .unwrap_or(DEFAULT_TIMEOUT_SPEECH_SECS);
-        Duration::from_secs(secs)
+            .unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SPEECH_SECS))
     }
 
     /// Fail rows a previous process left `running` (they cannot finish) and
