@@ -65,6 +65,24 @@ jobs:
         working-directory: rust
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The async-jobs tenant-scoping tests are the workspace's one DB-backed suite. The job
+      # database is a dedicated per-service Postgres in production; CI gives the tests a
+      # throwaway one on loopback (JOBS_TEST_DATABASE_URL) so the scoping SQL runs for real.
+      - name: start Postgres 19 for the jobs tests
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name mlx-jobs-pg \
+            -e POSTGRES_PASSWORD=postgres --shm-size=1g \
+            -p 127.0.0.1:5432:5432 \
+            postgres:19 -c fsync=off
+          for _ in $(seq 1 60); do
+            docker exec mlx-jobs-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec mlx-jobs-pg pg_isready -h 127.0.0.1 -U postgres
+
       - name: Tests
         working-directory: rust
+        env:
+          JOBS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: cargo test --workspace
