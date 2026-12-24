@@ -309,6 +309,7 @@ pub(crate) async fn render_speech_plan(
 /// [`render_speech_plan`] against a caller-owned deadline, so work that must
 /// share the one request budget (the legacy narration route's loudness premaster)
 /// can be bounded by the same instant instead of a fresh full timeout.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn render_speech_plan_until(
     app: &AppState,
     plan: SpeechRequestPlan,
