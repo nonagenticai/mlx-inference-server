@@ -123,7 +123,9 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
     let total_chars = input.chars().count();
     if total_chars > MAX_SPEECH_TOTAL_CHARS {
         return ApiError::invalid_request(format!(
-            "input is {total_chars} characters; at most {MAX_SPEECH_TOTAL_CHARS} are accepted"
+            "input is {total_chars} characters; a synchronous request accepts at most \
+             {MAX_SPEECH_TOTAL_CHARS}. Submit longer text as an async job \
+             (POST /v1/jobs, kind speech)."
         ))
         .with_code("input_too_long")
         .with_param("input")
