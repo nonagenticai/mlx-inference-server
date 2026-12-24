@@ -469,14 +469,20 @@ async fn speech_job(app: &AppState, input: &str) -> Response {
         }
     };
     if value.get("input").is_some() {
-        audio::speech_after_auth(
-            app.clone(),
-            &HeaderMap::new(),
-            Bytes::from(input.to_owned()),
-        )
-        .await
+        // The engine request forwards the caller's Content-Type to the engine
+        // sidecar; a job has no caller headers, so name JSON explicitly.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/json".parse().expect("static header"),
+        );
+        audio::speech_after_auth(app.clone(), &headers, Bytes::from(input.to_owned())).await
     } else if value.get("text").is_some() {
         let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/json".parse().expect("static header"),
+        );
         headers.insert(
             header::ACCEPT,
             "application/json".parse().expect("static header"),
@@ -651,9 +657,14 @@ mod tests {
         async fn forward(
             &self,
             capability: Capability,
-            _request: EngineRequest,
+            request: EngineRequest,
         ) -> Result<EngineResponse, WorkerError> {
             assert_eq!(capability, Capability::Speech);
+            assert_eq!(
+                request.content_type.as_deref(),
+                Some("application/json"),
+                "the engine sidecar needs the JSON content type"
+            );
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(EngineResponse {
                 status: 200,
