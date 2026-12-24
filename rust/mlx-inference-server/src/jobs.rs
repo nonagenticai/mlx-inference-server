@@ -922,6 +922,11 @@ mod tests {
         (status, value)
     }
 
+    /// Await a handler future and read its status and JSON body.
+    async fn call(future: impl std::future::Future<Output = Response>) -> (StatusCode, Value) {
+        response_status_and_json(future.await).await
+    }
+
     #[tokio::test]
     async fn jobs_are_scoped_to_the_admitted_tenant() {
         let Some(jobs) = test_jobs().await else {
@@ -943,16 +948,14 @@ mod tests {
         state.jobs = Some(Arc::new(jobs));
         let body = Bytes::from_static(br#"{"kind":"speech","input":{"text":"hello"}}"#);
 
-        let (status, _) =
-            response_status_and_json(create(State(state.clone()), HeaderMap::new(), body.clone()))
-                .await;
+        let (status, _) = call(create(State(state.clone()), HeaderMap::new(), body.clone())).await;
         assert_eq!(
             status,
             StatusCode::SERVICE_UNAVAILABLE,
             "an armed host refuses an anonymous create before any row is written"
         );
 
-        let (status, created) = response_status_and_json(create(
+        let (status, created) = call(create(
             State(state.clone()),
             licence_headers("tok-a"),
             body.clone(),
@@ -961,7 +964,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{created}");
         let id = created["id"].as_str().expect("the job id").to_owned();
 
-        let (status, view) = response_status_and_json(get(
+        let (status, view) = call(get(
             State(state.clone()),
             licence_headers("tok-a"),
             Path(id.clone()),
@@ -970,7 +973,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["status"], "queued");
 
-        let (status, _) = response_status_and_json(get(
+        let (status, _) = call(get(
             State(state.clone()),
             licence_headers("tok-b"),
             Path(id.clone()),
@@ -981,7 +984,7 @@ mod tests {
             StatusCode::NOT_FOUND,
             "another tenant cannot read the job"
         );
-        let (status, _) = response_status_and_json(cancel(
+        let (status, _) = call(cancel(
             State(state.clone()),
             licence_headers("tok-b"),
             Path(id.clone()),
@@ -992,7 +995,7 @@ mod tests {
             StatusCode::NOT_FOUND,
             "another tenant cannot cancel the job"
         );
-        let (status, view) = response_status_and_json(get(
+        let (status, view) = call(get(
             State(state.clone()),
             licence_headers("tok-a"),
             Path(id.clone()),
@@ -1004,7 +1007,7 @@ mod tests {
             "the foreign cancel changed nothing"
         );
 
-        let (status, _) = response_status_and_json(get(
+        let (status, _) = call(get(
             State(state.clone()),
             HeaderMap::new(),
             Path(id.clone()),
@@ -1016,7 +1019,7 @@ mod tests {
             "an anonymous read is refused on an armed host"
         );
 
-        let (status, view) = response_status_and_json(cancel(
+        let (status, view) = call(cancel(
             State(state.clone()),
             licence_headers("tok-a"),
             Path(id.clone()),
@@ -1045,21 +1048,18 @@ mod tests {
         state.jobs = Some(Arc::new(jobs));
         let body = Bytes::from_static(br#"{"kind":"speech","input":{"text":"hello"}}"#);
 
-        let (status, created) =
-            response_status_and_json(create(State(state.clone()), HeaderMap::new(), body)).await;
+        let (status, created) = call(create(State(state.clone()), HeaderMap::new(), body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{created}");
         let id = created["id"].as_str().expect("the job id").to_owned();
 
-        let (status, view) = response_status_and_json(get(
+        let (status, view) = call(get(
             State(state.clone()),
             HeaderMap::new(),
             Path(id.clone()),
         ))
         .await;
         assert_eq!(status, StatusCode::OK, "{view}");
-        let (status, view) =
-            response_status_and_json(cancel(State(state.clone()), HeaderMap::new(), Path(id)))
-                .await;
+        let (status, view) = call(cancel(State(state.clone()), HeaderMap::new(), Path(id))).await;
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["status"], "cancelled");
     }
