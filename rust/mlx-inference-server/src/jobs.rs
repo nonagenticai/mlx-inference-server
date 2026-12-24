@@ -135,7 +135,7 @@ pub async fn connect_from_env() -> Result<Option<Jobs>, String> {
         );
         return Ok(None);
     }
-    let retention = env_secs("JOBS_RETENTION_SECS", DEFAULT_RETENTION_SECS);
+    let retention = Duration::from_secs(env_secs("JOBS_RETENTION_SECS", DEFAULT_RETENTION_SECS));
     let mut timeouts = HashMap::new();
     timeouts.insert(
         KIND_OCR.to_owned(),
