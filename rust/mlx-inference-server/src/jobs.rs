@@ -9,8 +9,11 @@
 //! `input` is the request body of the host's synchronous route for that kind:
 //! the `/v1/ocr` body (`ocr`), the `/v1/images/generations` body (`image`),
 //! the `/v1/audio/speech` body (`input`) or the legacy `/api/tts/synthesize`
-//! body (`text`) for `speech`. The licence gate ran when the job was
-//! submitted, so execution does not re-present a token to the gate.
+//! body (`text`) for `speech`. The licence gate is enforced at the job
+//! surface: `POST`, `GET` and `DELETE` call `LicenceGate::authorise` before
+//! touching a row (a host with the gate disabled admits every caller, as the
+//! sync routes do), the job row stores the admitted tenant, and reads and
+//! cancels are scoped to that tenant. Execution does not re-present a token.
 //!
 //! One host serves one capability on its only GPU slot, so one worker task
 //! claims jobs sequentially. The row is the source of truth: a host restart
@@ -63,12 +66,14 @@ CREATE TABLE IF NOT EXISTS async_job (
     input text NOT NULL,
     result text,
     error text,
+    tenant_id text NOT NULL DEFAULT '',
     cancel_requested boolean NOT NULL DEFAULT false,
     created_at bigint NOT NULL,
     started_at bigint,
     finished_at bigint,
     expires_at bigint
 );
+ALTER TABLE async_job ADD COLUMN IF NOT EXISTS tenant_id text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS async_job_claim_idx ON async_job (status, kind, created_at);
 ";
 
@@ -246,29 +251,39 @@ impl Jobs {
         Ok(result.rows_affected())
     }
 
-    pub async fn enqueue(&self, kind: &str, input: &str) -> Result<String, sqlx::Error> {
+    pub async fn enqueue(
+        &self,
+        kind: &str,
+        input: &str,
+        tenant_id: &str,
+    ) -> Result<String, sqlx::Error> {
         let now = now_secs();
         let row = sqlx::query(
-            "INSERT INTO async_job (kind, input, status, created_at)
-             VALUES ($1, $2, 'queued', $3)
+            "INSERT INTO async_job (kind, input, status, created_at, tenant_id)
+             VALUES ($1, $2, 'queued', $3, $4)
              RETURNING id",
         )
         .bind(kind)
         .bind(input)
         .bind(now)
+        .bind(tenant_id)
         .fetch_one(&self.pool)
         .await?;
         row.try_get::<String, _>("id")
     }
 
-    pub async fn get(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+    /// Read one job as `tenant_id` sees it: a row created by another tenant is
+    /// indistinguishable from one that does not exist.
+    pub async fn get(&self, id: &str, tenant_id: &str) -> Result<Option<JobView>, sqlx::Error> {
         let row = sqlx::query(
             "SELECT id, kind, status, result, error, cancel_requested,
                     created_at, started_at, finished_at
                FROM async_job
-              WHERE id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+              WHERE id = $1 AND tenant_id = $2
+                AND (expires_at IS NULL OR expires_at >= $3)",
         )
         .bind(id)
+        .bind(tenant_id)
         .bind(now_secs())
         .fetch_optional(&self.pool)
         .await?;
@@ -289,28 +304,31 @@ impl Jobs {
     }
 
     /// Cancel a queued job, or flag a running one for its worker to discard.
-    /// Returns the job's view after the attempt (`None` when unknown/expired).
-    pub async fn cancel(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+    /// Returns the job's view after the attempt (`None` when unknown, expired
+    /// or owned by another tenant).
+    pub async fn cancel(&self, id: &str, tenant_id: &str) -> Result<Option<JobView>, sqlx::Error> {
         let now = now_secs();
         let expires = now + self.retention.as_secs() as i64;
         sqlx::query(
             "UPDATE async_job
                 SET status = 'cancelled', finished_at = $2, expires_at = $3
-              WHERE id = $1 AND status = 'queued'",
+              WHERE id = $1 AND tenant_id = $4 AND status = 'queued'",
         )
         .bind(id)
         .bind(now)
         .bind(expires)
+        .bind(tenant_id)
         .execute(&self.pool)
         .await?;
         sqlx::query(
             "UPDATE async_job SET cancel_requested = true
-              WHERE id = $1 AND status = 'running'",
+              WHERE id = $1 AND tenant_id = $2 AND status = 'running'",
         )
         .bind(id)
+        .bind(tenant_id)
         .execute(&self.pool)
         .await?;
-        self.get(id).await
+        self.get(id, tenant_id).await
     }
 
     /// Claim the oldest queued job of a configured kind, marking it running.
@@ -540,11 +558,19 @@ pub fn start(app: AppState) {
 }
 
 /// `POST /v1/jobs` — queue one job. Body: `{"kind": "<kind>", "input": {...}}`.
-pub async fn create(State(app): State<AppState>, body: Bytes) -> Response {
+///
+/// The licence gate runs before the row is written: an entitled caller's
+/// tenant is stored with the job; a host with the gate disabled admits every
+/// caller (tenant `""`), exactly like its sync routes.
+pub async fn create(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(jobs) = app.jobs.clone() else {
         return ApiError::service_unavailable("Async jobs are not configured on this host")
             .with_code("jobs_not_configured")
             .into_response();
+    };
+    let identity = match app.licence.authorise(&headers).await {
+        Ok(identity) => identity,
+        Err(refusal) => return refusal,
     };
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
@@ -576,7 +602,7 @@ pub async fn create(State(app): State<AppState>, body: Bytes) -> Response {
         }
     };
     let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "null".to_owned());
-    match jobs.enqueue(&kind, &input_json).await {
+    match jobs.enqueue(&kind, &input_json, &identity.tenant_id).await {
         Ok(id) => (
             StatusCode::ACCEPTED,
             axum::Json(json!({ "id": id, "kind": kind, "status": "queued" })),
@@ -589,14 +615,22 @@ pub async fn create(State(app): State<AppState>, body: Bytes) -> Response {
     }
 }
 
-/// `GET /v1/jobs/{id}`.
-pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+/// `GET /v1/jobs/{id}` — scoped to the admitted tenant.
+pub async fn get(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
     let Some(jobs) = app.jobs.clone() else {
         return ApiError::service_unavailable("Async jobs are not configured on this host")
             .with_code("jobs_not_configured")
             .into_response();
     };
-    match jobs.get(&id).await {
+    let identity = match app.licence.authorise(&headers).await {
+        Ok(identity) => identity,
+        Err(refusal) => return refusal,
+    };
+    match jobs.get(&id, &identity.tenant_id).await {
         Ok(Some(view)) => axum::Json(view.to_json()).into_response(),
         Ok(None) => ApiError::not_found("no such job, or it has expired").into_response(),
         Err(err) => {
@@ -606,14 +640,23 @@ pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> Respons
     }
 }
 
-/// `DELETE /v1/jobs/{id}` — cancel a queued job or flag a running one.
-pub async fn cancel(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+/// `DELETE /v1/jobs/{id}` — cancel a queued job or flag a running one; scoped
+/// to the admitted tenant.
+pub async fn cancel(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
     let Some(jobs) = app.jobs.clone() else {
         return ApiError::service_unavailable("Async jobs are not configured on this host")
             .with_code("jobs_not_configured")
             .into_response();
     };
-    match jobs.cancel(&id).await {
+    let identity = match app.licence.authorise(&headers).await {
+        Ok(identity) => identity,
+        Err(refusal) => return refusal,
+    };
+    match jobs.cancel(&id, &identity.tenant_id).await {
         Ok(Some(view)) => axum::Json(view.to_json()).into_response(),
         Ok(None) => ApiError::not_found("no such job, or it has expired").into_response(),
         Err(err) => {
@@ -796,6 +839,229 @@ mod tests {
         let answer: Value = serde_json::from_slice(&body).expect("image json");
         assert!(answer["data"][0]["b64_json"].is_string());
         assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The DB-backed fixture: `JOBS_TEST_DATABASE_URL` names the Postgres the
+    /// tenant-scoping tests run against. In CI it is required (a missing URL
+    /// must not read as a green skip); a bare local `cargo test` without a
+    /// database skips and says so.
+    async fn test_jobs() -> Option<Jobs> {
+        let url = match std::env::var("JOBS_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "JOBS_TEST_DATABASE_URL must be set in CI (the tenant-scoping tests need Postgres)"
+                );
+                eprintln!("skipping DB-backed jobs tests: JOBS_TEST_DATABASE_URL is unset");
+                return None;
+            }
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect the test database");
+        sqlx::raw_sql(SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .expect("apply the async_job schema");
+        Some(Jobs {
+            pool,
+            kinds: vec![KIND_SPEECH.to_owned()],
+            retention: Duration::from_secs(3600),
+            timeouts: HashMap::from([(KIND_SPEECH.to_owned(), Duration::from_secs(30))]),
+        })
+    }
+
+    fn licence_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tenant-id",
+            format!("Bearer {token}").parse().expect("header value"),
+        );
+        headers
+    }
+
+    /// A licence introspection stub that maps each token to a tenant.
+    async fn licence_stub() -> String {
+        let app = axum::Router::new().route(
+            "/license/introspect",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let token = body["token"].as_str().unwrap_or_default();
+                let tenant = match token {
+                    "tok-a" => "tenant-a",
+                    "tok-b" => "tenant-b",
+                    _ => "tenant-x",
+                };
+                axum::Json(json!({
+                    "active": true,
+                    "tenant_id": tenant,
+                    "status": "active",
+                    "app": { "key": "speech" },
+                    "expires_at": "2099-01-01T00:00:00Z"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the licence stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn response_status_and_json(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn jobs_are_scoped_to_the_admitted_tenant() {
+        let Some(jobs) = test_jobs().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ('tenant-a', 'tenant-b')")
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let mut state = armed_state(worker);
+        let base = licence_stub().await;
+        state.licence = Arc::new(LicenceGate::new(LicenceConfig::for_test(
+            format!("{base}/license/introspect"),
+            format!("{base}/licenses/active"),
+        )));
+        state.jobs = Some(Arc::new(jobs));
+        let body = Bytes::from_static(br#"{"kind":"speech","input":{"text":"hello"}}"#);
+
+        let (status, _) =
+            response_status_and_json(create(State(state.clone()), HeaderMap::new(), body.clone()))
+                .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an armed host refuses an anonymous create before any row is written"
+        );
+
+        let (status, created) = response_status_and_json(create(
+            State(state.clone()),
+            licence_headers("tok-a"),
+            body.clone(),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        let id = created["id"].as_str().expect("the job id").to_owned();
+
+        let (status, view) = response_status_and_json(get(
+            State(state.clone()),
+            licence_headers("tok-a"),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["status"], "queued");
+
+        let (status, _) = response_status_and_json(get(
+            State(state.clone()),
+            licence_headers("tok-b"),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another tenant cannot read the job"
+        );
+        let (status, _) = response_status_and_json(cancel(
+            State(state.clone()),
+            licence_headers("tok-b"),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another tenant cannot cancel the job"
+        );
+        let (status, view) = response_status_and_json(get(
+            State(state.clone()),
+            licence_headers("tok-a"),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            view["status"], "queued",
+            "the foreign cancel changed nothing"
+        );
+
+        let (status, _) = response_status_and_json(get(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an anonymous read is refused on an armed host"
+        );
+
+        let (status, view) = response_status_and_json(cancel(
+            State(state.clone()),
+            licence_headers("tok-a"),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn an_unarmed_host_keeps_the_job_round_trip() {
+        let Some(jobs) = test_jobs().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM async_job WHERE tenant_id = ''")
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
+        config.auth_enabled = false;
+        let mut state = AppState::with_masterer(config, worker, Arc::new(PassthroughMasterer));
+        state.licence = Arc::new(LicenceGate::new(LicenceConfig::disabled()));
+        state.jobs = Some(Arc::new(jobs));
+        let body = Bytes::from_static(br#"{"kind":"speech","input":{"text":"hello"}}"#);
+
+        let (status, created) =
+            response_status_and_json(create(State(state.clone()), HeaderMap::new(), body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        let id = created["id"].as_str().expect("the job id").to_owned();
+
+        let (status, view) = response_status_and_json(get(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let (status, view) =
+            response_status_and_json(cancel(State(state.clone()), HeaderMap::new(), Path(id)))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["status"], "cancelled");
     }
 
     #[tokio::test]
