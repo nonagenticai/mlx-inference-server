@@ -10,6 +10,7 @@ pub mod config;
 pub mod error;
 pub mod gpu_lock;
 pub mod http;
+pub mod jobs;
 pub mod licence;
 pub mod logging;
 pub mod media_gateway;

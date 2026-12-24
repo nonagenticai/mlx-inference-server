@@ -1,0 +1,567 @@
+//! Async media jobs: a Postgres-backed queue for long-running GPU work.
+//!
+//! The synchronous surface (`/v1/ocr`, `/v1/images/generations`,
+//! `/v1/audio/speech`) stays, bounded by the host budgets; the same work can be
+//! submitted as a job (`POST /v1/jobs`), which records the request in Postgres,
+//! runs it on this host under a per-kind ceiling, and stores the HTTP answer
+//! (status, content type, base64 body) for `GET /v1/jobs/{id}`.
+//!
+//! One host serves one capability on its only GPU slot, so one worker task
+//! claims jobs sequentially. The row is the source of truth: a host restart
+//! fails in-flight (`running`) jobs and the next claim picks up `queued` ones.
+//! A dedicated database + role belongs to this service (one service = one DB =
+//! one user); `JOBS_DATABASE_URL` names it. No URL disables the job surface.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use sqlx::Row;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+
+use crate::error::ApiError;
+use crate::http::{AppState, audio, capabilities, ocr};
+
+/// Job kinds this server knows how to run.
+pub const KIND_OCR: &str = "ocr";
+pub const KIND_IMAGE: &str = "image";
+pub const KIND_SPEECH: &str = "speech";
+
+/// `JOBS_RETENTION_SECS` default: how long an ended job stays readable.
+pub const DEFAULT_RETENTION_SECS: u64 = 3_600;
+/// Per-kind job ceilings (`JOBS_TIMEOUT_<KIND>_SECS`).
+pub const DEFAULT_TIMEOUT_OCR_SECS: u64 = 900;
+pub const DEFAULT_TIMEOUT_IMAGE_SECS: u64 = 1_320;
+pub const DEFAULT_TIMEOUT_SPEECH_SECS: u64 = 210;
+
+/// Largest stored result body read back from a handler.
+const MAX_RESULT_BYTES: usize = 128 * 1024 * 1024;
+/// Longest stored error text.
+const MAX_ERROR_CHARS: usize = 2_000;
+/// How often the idle worker also sweeps expired rows.
+const CLEANUP_EVERY: Duration = Duration::from_secs(30);
+
+/// Idempotent schema: the service owns its database.
+const SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS async_job (
+    id text PRIMARY KEY DEFAULT (gen_random_uuid()::text),
+    kind text NOT NULL,
+    status text NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled')),
+    input text NOT NULL,
+    result text,
+    error text,
+    cancel_requested boolean NOT NULL DEFAULT false,
+    created_at bigint NOT NULL,
+    started_at bigint,
+    finished_at bigint,
+    expires_at bigint
+);
+CREATE INDEX IF NOT EXISTS async_job_claim_idx ON async_job (status, kind, created_at);
+";
+
+/// A claimed job row.
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub id: String,
+    pub kind: String,
+    pub input: String,
+}
+
+/// A job as the HTTP surface shows it.
+#[derive(Debug, Clone)]
+pub struct JobView {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub cancel_requested: bool,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+impl JobView {
+    pub fn to_json(&self) -> Value {
+        let result = self
+            .result
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "status": self.status,
+            "result": result,
+            "error": self.error,
+            "cancel_requested": self.cancel_requested,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        })
+    }
+}
+
+/// The job subsystem: pool, kinds this host claims, and ceilings.
+pub struct Jobs {
+    pool: PgPool,
+    kinds: Vec<String>,
+    retention: Duration,
+    timeouts: HashMap<String, Duration>,
+}
+
+/// Read `JOBS_DATABASE_URL`, `ASYNC_JOBS_KINDS`, `JOBS_RETENTION_SECS` and the
+/// per-kind ceilings from the environment. `Ok(None)` when jobs are disabled
+/// (no database URL or no kinds).
+pub async fn connect_from_env() -> Result<Option<Jobs>, String> {
+    let url = std::env::var("JOBS_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let kinds = kinds_from_env();
+    if kinds.is_empty() {
+        tracing::warn!(
+            "JOBS_DATABASE_URL is set but ASYNC_JOBS_KINDS names no kind (ocr|image|speech); async jobs disabled"
+        );
+        return Ok(None);
+    }
+    let retention = env_secs("JOBS_RETENTION_SECS", DEFAULT_RETENTION_SECS);
+    let mut timeouts = HashMap::new();
+    timeouts.insert(
+        KIND_OCR.to_owned(),
+        env_secs("JOBS_TIMEOUT_OCR_SECS", DEFAULT_TIMEOUT_OCR_SECS),
+    );
+    timeouts.insert(
+        KIND_IMAGE.to_owned(),
+        env_secs("JOBS_TIMEOUT_IMAGE_SECS", DEFAULT_TIMEOUT_IMAGE_SECS),
+    );
+    timeouts.insert(
+        KIND_SPEECH.to_owned(),
+        env_secs("JOBS_TIMEOUT_SPEECH_SECS", DEFAULT_TIMEOUT_SPEECH_SECS),
+    );
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .map_err(|err| format!("JOBS_DATABASE_URL connect failed: {err}"))?;
+    sqlx::raw_sql(SCHEMA_SQL)
+        .execute(&pool)
+        .await
+        .map_err(|err| format!("async_job schema failed: {err}"))?;
+    Ok(Some(Jobs {
+        pool,
+        kinds,
+        retention,
+        timeouts,
+    }))
+}
+
+fn kinds_from_env() -> Vec<String> {
+    let raw = std::env::var("ASYNC_JOBS_KINDS").unwrap_or_default();
+    let mut kinds: Vec<String> = raw
+        .split(',')
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| matches!(k.as_str(), KIND_OCR | KIND_IMAGE | KIND_SPEECH))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+fn env_secs(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Jobs {
+    pub fn kinds(&self) -> &[String] {
+        &self.kinds
+    }
+
+    pub fn timeout_for(&self, kind: &str) -> Duration {
+        let secs = self
+            .timeouts
+            .get(kind)
+            .copied()
+            .unwrap_or(DEFAULT_TIMEOUT_SPEECH_SECS);
+        Duration::from_secs(secs)
+    }
+
+    /// Fail rows a previous process left `running` (they cannot finish) and
+    /// leave `queued` rows for the claim loop.
+    pub async fn recover(&self) -> Result<u64, sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        let result = sqlx::query(
+            "UPDATE async_job
+                SET status = 'failed',
+                    error = COALESCE(error, 'host restarted before the job finished'),
+                    finished_at = $1,
+                    expires_at = $2
+              WHERE status = 'running'",
+        )
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn cleanup(&self) -> Result<u64, sqlx::Error> {
+        let result =
+            sqlx::query("DELETE FROM async_job WHERE expires_at IS NOT NULL AND expires_at < $1")
+                .bind(now_secs())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn enqueue(&self, kind: &str, input: &str) -> Result<String, sqlx::Error> {
+        let now = now_secs();
+        let row = sqlx::query(
+            "INSERT INTO async_job (kind, input, status, created_at)
+             VALUES ($1, $2, 'queued', $3)
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(input)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        row.try_get::<String, _>("id")
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, kind, status, result, error, cancel_requested,
+                    created_at, started_at, finished_at
+               FROM async_job
+              WHERE id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+        )
+        .bind(id)
+        .bind(now_secs())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(JobView {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                status: row.try_get("status")?,
+                result: row.try_get("result")?,
+                error: row.try_get("error")?,
+                cancel_requested: row.try_get("cancel_requested")?,
+                created_at: row.try_get("created_at")?,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+            }),
+            None => None,
+        })
+    }
+
+    /// Cancel a queued job, or flag a running one for its worker to discard.
+    /// Returns the job's view after the attempt (`None` when unknown/expired).
+    pub async fn cancel(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        sqlx::query(
+            "UPDATE async_job
+                SET status = 'cancelled', finished_at = $2, expires_at = $3
+              WHERE id = $1 AND status = 'queued'",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE async_job SET cancel_requested = true
+              WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get(id).await
+    }
+
+    /// Claim the oldest queued job of a configured kind, marking it running.
+    pub async fn claim(&self) -> Result<Option<ClaimedJob>, sqlx::Error> {
+        let row = sqlx::query(
+            "UPDATE async_job
+                SET status = 'running', started_at = $1
+              WHERE id = (
+                    SELECT id FROM async_job
+                     WHERE status = 'queued' AND kind = ANY($2)
+                     ORDER BY created_at
+                     LIMIT 1
+                     FOR UPDATE SKIP LOCKED
+              )
+             RETURNING id, kind, input",
+        )
+        .bind(now_secs())
+        .bind(&self.kinds)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(ClaimedJob {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                input: row.try_get("input")?,
+            }),
+            None => None,
+        })
+    }
+
+    /// Record the terminal state of a running job. A job the caller cancelled
+    /// while it ran is stored `cancelled`, never as a success.
+    pub async fn finish(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        sqlx::query(
+            "UPDATE async_job
+                SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
+                    result = CASE WHEN cancel_requested THEN NULL ELSE $3 END,
+                    error = CASE WHEN cancel_requested THEN 'cancelled by caller' ELSE $4 END,
+                    finished_at = $5,
+                    expires_at = $6
+              WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(result)
+        .bind(error)
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Run one claimed job under its kind's ceiling, call the same handler the
+    /// synchronous route uses, and store the outcome.
+    pub async fn run_claimed(self: &Arc<Self>, app: &AppState, job: ClaimedJob) {
+        let timeout = self.timeout_for(&job.kind);
+        let outcome = tokio::time::timeout(timeout, execute(app, &job.kind, &job.input)).await;
+        match outcome {
+            Err(_) => {
+                let message = format!("job_timeout: did not finish within {timeout:?}");
+                if let Err(err) = self.finish(&job.id, "failed", None, Some(&message)).await {
+                    tracing::error!(job = %job.id, error = %err, "recording job timeout failed");
+                }
+            }
+            Ok(Err(message)) => {
+                if let Err(err) = self.finish(&job.id, "failed", None, Some(&message)).await {
+                    tracing::error!(job = %job.id, error = %err, "recording job failure failed");
+                }
+            }
+            Ok(Ok((status, content_type, body))) => {
+                let encoded = STANDARD.encode(&body);
+                let result = json!({
+                    "status": status.as_u16(),
+                    "content_type": content_type,
+                    "body_base64": encoded,
+                })
+                .to_string();
+                if status.is_success() {
+                    if let Err(err) = self.finish(&job.id, "succeeded", Some(&result), None).await {
+                        tracing::error!(job = %job.id, error = %err, "recording job success failed");
+                    }
+                } else {
+                    let text: String = String::from_utf8_lossy(&body)
+                        .chars()
+                        .take(MAX_ERROR_CHARS)
+                        .collect();
+                    let error = format!("HTTP {}: {text}", status.as_u16());
+                    if let Err(err) = self
+                        .finish(&job.id, "failed", Some(&result), Some(&error))
+                        .await
+                    {
+                        tracing::error!(job = %job.id, error = %err, "recording job failure failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Call the synchronous handler for `kind` and collect its answer.
+#[allow(clippy::result_large_err)]
+async fn execute(
+    app: &AppState,
+    kind: &str,
+    input: &str,
+) -> Result<(StatusCode, Option<String>, Bytes), String> {
+    let response: Response = match kind {
+        KIND_OCR => match ocr::run(app, input.as_bytes()).await {
+            Ok(response) => response,
+            Err(err) => err.into_response(),
+        },
+        KIND_IMAGE => {
+            capabilities::image_generations(
+                State(app.clone()),
+                HeaderMap::new(),
+                Bytes::from(input.to_owned()),
+            )
+            .await
+        }
+        KIND_SPEECH => {
+            audio::speech(
+                State(app.clone()),
+                HeaderMap::new(),
+                Bytes::from(input.to_owned()),
+            )
+            .await
+        }
+        other => return Err(format!("unsupported job kind: {other}")),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_RESULT_BYTES)
+        .await
+        .map_err(|err| format!("reading the job result failed: {err}"))?;
+    Ok((status, content_type, bytes))
+}
+
+/// Start the job worker for this process. A no-op when jobs are disabled.
+pub fn start(app: AppState) {
+    let Some(jobs) = app.jobs.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(err) = jobs.recover().await {
+            tracing::error!(error = %err, "async job recovery failed");
+        }
+        let mut last_cleanup = std::time::Instant::now();
+        loop {
+            match jobs.claim().await {
+                Ok(Some(job)) => jobs.run_claimed(&app, job).await,
+                Ok(None) => {
+                    if last_cleanup.elapsed() >= CLEANUP_EVERY {
+                        last_cleanup = std::time::Instant::now();
+                        if let Err(err) = jobs.cleanup().await {
+                            tracing::warn!(error = %err, "async job cleanup failed");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "async job claim failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    });
+}
+
+/// `POST /v1/jobs` — queue one job. Body: `{"kind": "<kind>", "input": {...}}`.
+pub async fn create(State(app): State<AppState>, body: Bytes) -> Response {
+    let Some(jobs) = app.jobs.clone() else {
+        return ApiError::service_unavailable("Async jobs are not configured on this host")
+            .with_code("jobs_not_configured")
+            .into_response();
+    };
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(err) => {
+            return ApiError::invalid_request(format!("invalid JSON body: {err}")).into_response();
+        }
+    };
+    let kind = request
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|k| k.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !jobs.kinds().iter().any(|k| k == &kind) {
+        return ApiError::invalid_request(format!(
+            "kind must be one of this host's async job kinds: {}",
+            jobs.kinds().join(", ")
+        ))
+        .with_code("invalid_kind")
+        .with_param("kind")
+        .into_response();
+    }
+    let input = match request.get("input") {
+        Some(input) => input.clone(),
+        None => {
+            return ApiError::invalid_request("input is required")
+                .with_code("invalid_input")
+                .with_param("input")
+                .into_response();
+        }
+    };
+    let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "null".to_owned());
+    match jobs.enqueue(&kind, &input_json).await {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "id": id, "kind": kind, "status": "queued" })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "enqueueing async job failed");
+            ApiError::internal("the job could not be queued").into_response()
+        }
+    }
+}
+
+/// `GET /v1/jobs/{id}`.
+pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(jobs) = app.jobs.clone() else {
+        return ApiError::service_unavailable("Async jobs are not configured on this host")
+            .with_code("jobs_not_configured")
+            .into_response();
+    };
+    match jobs.get(&id).await {
+        Ok(Some(view)) => axum::Json(view.to_json()).into_response(),
+        Ok(None) => ApiError::not_found("no such job, or it has expired").into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "reading async job failed");
+            ApiError::internal("the job could not be read").into_response()
+        }
+    }
+}
+
+/// `DELETE /v1/jobs/{id}` — cancel a queued job or flag a running one.
+pub async fn cancel(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(jobs) = app.jobs.clone() else {
+        return ApiError::service_unavailable("Async jobs are not configured on this host")
+            .with_code("jobs_not_configured")
+            .into_response();
+    };
+    match jobs.cancel(&id).await {
+        Ok(Some(view)) => axum::Json(view.to_json()).into_response(),
+        Ok(None) => ApiError::not_found("no such job, or it has expired").into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "cancelling async job failed");
+            ApiError::internal("the job could not be cancelled").into_response()
+        }
+    }
+}

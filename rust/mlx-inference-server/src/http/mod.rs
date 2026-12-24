@@ -65,6 +65,9 @@ pub struct AppState {
     /// The process-wide generation slot. One instance per app, so a test can
     /// inject a private gate instead of mutating the process-global one.
     pub admission: Arc<Admission>,
+    /// Async media jobs (Postgres-backed); `None` when `JOBS_DATABASE_URL` or
+    /// `ASYNC_JOBS_KINDS` is unset.
+    pub jobs: Option<Arc<crate::jobs::Jobs>>,
 }
 
 impl AppState {
@@ -97,7 +100,14 @@ impl AppState {
             // app is what talks to it. A process-global gate would leak between
             // independent routers (tests, a future second engine).
             admission: Arc::new(Admission::from_env()),
+            jobs: None,
         }
+    }
+
+    /// Attach the async job subsystem (main does this after connecting).
+    pub fn with_jobs(mut self, jobs: Option<Arc<crate::jobs::Jobs>>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     /// The model a client gets when it omits the field: `DEFAULT_MODEL`, else
@@ -148,7 +158,15 @@ pub fn router(state: AppState) -> Router {
             .route("/v1/models", get(models::list_models))
             // Wildcard so ids containing `/` (`mlx-community/AREX-2-6bit`) resolve;
             // `openai_api.py` captures the same thing with `{model_id:path}`.
-            .route("/v1/models/{*model_id}", get(models::get_model));
+            .route("/v1/models/{*model_id}", get(models::get_model))
+            // Async media jobs: submit, poll and cancel. The job kind is the
+            // host's own (ocr/image/speech); `ASYNC_JOBS_KINDS` decides which
+            // kinds this host claims.
+            .route("/v1/jobs", post(crate::jobs::create))
+            .route(
+                "/v1/jobs/{id}",
+                get(crate::jobs::get).delete(crate::jobs::cancel),
+            );
         if chat_enabled {
             routes = routes
                 .route("/v1/chat/completions", post(chat::create_chat_completion))

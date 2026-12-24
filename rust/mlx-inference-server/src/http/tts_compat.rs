@@ -36,7 +36,7 @@ use crate::error::ApiError;
 use super::AppState;
 use super::audio::{
     ENGINE_SAMPLE_RATE, PlannedPiece, Segmentation, SpeechRequestPlan, TimelineItem, parse_wav,
-    plan_pieces, render_speech_plan, speech_engine_request,
+    plan_pieces, render_speech_plan_until, speech_engine_request,
 };
 
 /// Longest accepted `text`, matching the reference request model. Shared with
@@ -93,6 +93,9 @@ pub async fn synthesize_compat(
     if let Err(refusal) = app.licence.authorise(&headers).await {
         return refusal;
     }
+    // One request budget from arrival covers both the synthesis batch and the
+    // loudness premaster below (the premaster used to run outside the deadline).
+    let deadline = tokio::time::Instant::now() + app.config.tts_request_timeout;
 
     let request: SynthesizeRequest = match serde_json::from_slice(&body) {
         Ok(value) => value,
@@ -182,7 +185,7 @@ pub async fn synthesize_compat(
     if plan.pieces.is_empty() {
         return ApiError::invalid_request("text contains no speakable content").into_response();
     }
-    let audio = match render_speech_plan(&app, plan).await {
+    let audio = match render_speech_plan_until(&app, plan, deadline).await {
         Ok(audio) => audio,
         Err(response) => return response,
     };
@@ -200,14 +203,23 @@ pub async fn synthesize_compat(
     let masterer = app.masterer.clone();
     let sample_rate = format.sample_rate;
     let targets = validated.master_lufs;
-    let mastered = match tokio::task::spawn_blocking(move || {
-        masterer.master(&wav, sample_rate, targets)
-    })
+    let mastered = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || masterer.master(&wav, sample_rate, targets)),
+    )
     .await
     {
-        Ok(mastered) => mastered,
-        Err(err) => {
+        Ok(Ok(mastered)) => mastered,
+        Ok(Err(err)) => {
             return ApiError::internal(format!("the premaster task failed: {err}")).into_response();
+        }
+        Err(_) => {
+            return ApiError::gateway_timeout(format!(
+                "the speech request (with its premaster) did not finish within {:?} (TTS_REQUEST_TIMEOUT_SECS)",
+                app.config.tts_request_timeout
+            ))
+            .with_code("timeout")
+            .into_response();
         }
     };
 

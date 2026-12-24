@@ -82,13 +82,22 @@ pub async fn ocr(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -
     if let Err(refusal) = app.licence.authorise(&headers).await {
         return refusal;
     }
-    match run(&app, &body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
+    let timeout = app.config.ocr_request_timeout;
+    match tokio::time::timeout(timeout, run(&app, &body)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => ApiError::gateway_timeout(format!(
+            "the OCR request did not finish within {:?} (OCR_REQUEST_TIMEOUT_SECS)",
+            timeout
+        ))
+        .with_code("timeout")
+        .into_response(),
     }
 }
 
-async fn run(app: &AppState, body: &[u8]) -> Result<Response, ApiError> {
+/// The OCR work behind `/v1/ocr` (also used by the async job runner): one
+/// deadline wraps the whole page loop; the per-page timeout stays inside it.
+pub(crate) async fn run(app: &AppState, body: &[u8]) -> Result<Response, ApiError> {
     let request = OcrRequest::parse(body)?;
     require_page_budget(request.pages.as_deref(), app.config.ocr_max_pages)?;
 
