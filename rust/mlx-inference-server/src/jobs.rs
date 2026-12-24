@@ -846,6 +846,10 @@ mod tests {
     /// must not read as a green skip); a bare local `cargo test` without a
     /// database skips and says so.
     async fn test_jobs() -> Option<Jobs> {
+        // The two DB tests run in parallel in one test binary; concurrent `CREATE TABLE IF
+        // NOT EXISTS` races in Postgres (pg_type_typname_nsp_index), so the schema is applied
+        // exactly once, behind a cell the tests await.
+        static SCHEMA_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
         let url = match std::env::var("JOBS_TEST_DATABASE_URL") {
             Ok(url) if !url.trim().is_empty() => url,
             _ => {
@@ -862,10 +866,14 @@ mod tests {
             .connect(&url)
             .await
             .expect("connect the test database");
-        sqlx::raw_sql(SCHEMA_SQL)
-            .execute(&pool)
-            .await
-            .expect("apply the async_job schema");
+        SCHEMA_READY
+            .get_or_init(|| async {
+                sqlx::raw_sql(SCHEMA_SQL)
+                    .execute(&pool)
+                    .await
+                    .expect("apply the async_job schema");
+            })
+            .await;
         Some(Jobs {
             pool,
             kinds: vec![KIND_SPEECH.to_owned()],
