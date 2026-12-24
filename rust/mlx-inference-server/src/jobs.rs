@@ -616,12 +616,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::capability::Capability;
     use crate::config::Config;
     use crate::http::audio::{WavFormat, build_wav};
     use crate::licence::{LicenceConfig, LicenceGate};
-    use crate::worker::{
-        Capability, EngineRequest, EngineResponse, Worker, WorkerError, WorkerStatus,
-    };
+    use crate::worker::{EngineRequest, EngineResponse, Worker, WorkerError, WorkerStatus};
 
     const SAMPLES: usize = 240;
 
