@@ -101,6 +101,15 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
     if let Err(refusal) = app.licence.authorise(&headers).await {
         return refusal;
     }
+    speech_after_auth(app, &headers, body).await
+}
+
+/// The OpenAI speech work after the licence check. The sync route checks the
+/// caller's token first; the async job runner checked it when the job was
+/// submitted (the job row is authenticated) and must not re-present an empty
+/// header map to the gate.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn speech_after_auth(app: AppState, headers: &HeaderMap, body: Bytes) -> Response {
     let mut request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(err) => {
@@ -141,7 +150,7 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
         request["model"] = Value::String(model);
     }
 
-    match synthesize(&app, &headers, &request, &input, Segmentation::EngineCap).await {
+    match synthesize(&app, headers, &request, &input, Segmentation::EngineCap).await {
         Ok(audio) => with_audio_headers(audio, Some(&voice)),
         Err(response) => response,
     }

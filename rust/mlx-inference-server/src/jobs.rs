@@ -6,6 +6,12 @@
 //! runs it on this host under a per-kind ceiling, and stores the HTTP answer
 //! (status, content type, base64 body) for `GET /v1/jobs/{id}`.
 //!
+//! `input` is the request body of the host's synchronous route for that kind:
+//! the `/v1/ocr` body (`ocr`), the `/v1/images/generations` body (`image`),
+//! the `/v1/audio/speech` body (`input`) or the legacy `/api/tts/synthesize`
+//! body (`text`) for `speech`. The licence gate ran when the job was
+//! submitted, so execution does not re-present a token to the gate.
+//!
 //! One host serves one capability on its only GPU slot, so one worker task
 //! claims jobs sequentially. The row is the source of truth: a host restart
 //! fails in-flight (`running`) jobs and the next claim picks up `queued` ones.
@@ -27,7 +33,7 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
 use crate::error::ApiError;
-use crate::http::{AppState, audio, capabilities, ocr};
+use crate::http::{AppState, audio, capabilities, ocr, tts_compat};
 
 /// Job kinds this server knows how to run.
 pub const KIND_OCR: &str = "ocr";
@@ -433,14 +439,7 @@ async fn execute(
             )
             .await
         }
-        KIND_SPEECH => {
-            audio::speech(
-                State(app.clone()),
-                HeaderMap::new(),
-                Bytes::from(input.to_owned()),
-            )
-            .await
-        }
+        KIND_SPEECH => speech_job(app, input).await,
         other => return Err(format!("unsupported job kind: {other}")),
     };
     let status = response.status();
@@ -453,6 +452,47 @@ async fn execute(
         .await
         .map_err(|err| format!("reading the job result failed: {err}"))?;
     Ok((status, content_type, bytes))
+}
+
+/// A speech job's input is the sync body of whichever speech dialect the
+/// caller uses: `{input, voice, …}` for `/v1/audio/speech`, or `{text, voice,
+/// …}` for the legacy narration contract `/api/tts/synthesize` (which answers
+/// the JSON envelope carrying `audio_base64`, the shape the narration callers
+/// read). The licence token was checked when the job was submitted, so the
+/// work runs without re-presenting it.
+async fn speech_job(app: &AppState, input: &str) -> Response {
+    let value: Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(err) => {
+            return ApiError::invalid_request(format!("invalid speech job input: {err}"))
+                .into_response();
+        }
+    };
+    if value.get("input").is_some() {
+        audio::speech_after_auth(
+            app.clone(),
+            &HeaderMap::new(),
+            Bytes::from(input.to_owned()),
+        )
+        .await
+    } else if value.get("text").is_some() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            "application/json".parse().expect("static header"),
+        );
+        tts_compat::synthesize_compat_after_auth(
+            app.clone(),
+            &headers,
+            Bytes::from(input.to_owned()),
+        )
+        .await
+    } else {
+        ApiError::invalid_request(
+            "speech job input must be a /v1/audio/speech body (input) or a /api/tts/synthesize body (text)",
+        )
+        .into_response()
+    }
 }
 
 /// Start the job worker for this process. A no-op when jobs are disabled.
@@ -567,5 +607,174 @@ pub async fn cancel(State(app): State<AppState>, Path(id): Path<String>) -> Resp
             tracing::error!(error = %err, "cancelling async job failed");
             ApiError::internal("the job could not be cancelled").into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::config::Config;
+    use crate::http::audio::{WavFormat, build_wav};
+    use crate::licence::{LicenceConfig, LicenceGate};
+    use crate::worker::{
+        Capability, EngineRequest, EngineResponse, Worker, WorkerError, WorkerStatus,
+    };
+
+    const SAMPLES: usize = 240;
+
+    struct SpeechWorker {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for SpeechWorker {
+        async fn models(&self) -> Result<Vec<crate::worker::ModelRecord>, WorkerError> {
+            Ok(Vec::new())
+        }
+        async fn generate(
+            &self,
+            _req: crate::worker::GenerateRequest,
+        ) -> Result<crate::worker::GenerateStream, WorkerError> {
+            Err(WorkerError::Unavailable("not a chat worker".to_owned()))
+        }
+        fn capabilities(&self) -> &[Capability] {
+            &[Capability::Speech]
+        }
+        async fn ping(&self) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn status(&self) -> WorkerStatus {
+            WorkerStatus::Up
+        }
+        async fn forward(
+            &self,
+            capability: Capability,
+            _request: EngineRequest,
+        ) -> Result<EngineResponse, WorkerError> {
+            assert_eq!(capability, Capability::Speech);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(EngineResponse {
+                status: 200,
+                content_type: Some("audio/wav".to_owned()),
+                body: Bytes::from(build_wav(
+                    WavFormat {
+                        channels: 1,
+                        sample_rate: 24_000,
+                        bits_per_sample: 16,
+                    },
+                    &vec![0u8; SAMPLES * 2],
+                )),
+            })
+        }
+        async fn forward_batch(
+            &self,
+            capability: Capability,
+            requests: Vec<EngineRequest>,
+        ) -> Result<Vec<EngineResponse>, WorkerError> {
+            let mut out = Vec::with_capacity(requests.len());
+            for request in requests {
+                out.push(self.forward(capability, request).await?);
+            }
+            Ok(out)
+        }
+    }
+
+    struct PassthroughMasterer;
+
+    impl crate::audio::premaster::Masterer for PassthroughMasterer {
+        fn master(
+            &self,
+            wav: &[u8],
+            _sample_rate: u32,
+            _target_lufs: f64,
+        ) -> crate::audio::premaster::MasteredAudio {
+            crate::audio::premaster::MasteredAudio {
+                wav: wav.to_vec(),
+                lufs: Some(-18.0),
+                true_peak: Some(-1.5),
+                degraded: None,
+            }
+        }
+    }
+
+    /// A speech host with the licence gate ARMED, exactly like the live TTS
+    /// host: an anonymous sync request is refused, while a job executes.
+    fn armed_state(worker: Arc<SpeechWorker>) -> AppState {
+        let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
+        config.auth_enabled = false;
+        let mut state = AppState::with_masterer(config, worker, Arc::new(PassthroughMasterer));
+        state.licence = Arc::new(LicenceGate::new(LicenceConfig::for_test(
+            "http://127.0.0.1:1/introspect".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+        )));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_legacy_speech_job_answers_the_json_envelope_on_an_armed_host() {
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let state = armed_state(worker.clone());
+        assert!(
+            state.licence.authorise(&HeaderMap::new()).await.is_err(),
+            "the armed gate must refuse an anonymous sync request"
+        );
+        let (status, content_type, body) =
+            execute(&state, KIND_SPEECH, r#"{"text":"Hello there."}"#)
+                .await
+                .expect("speech job executes");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let envelope: Value = serde_json::from_slice(&body).expect("json envelope");
+        assert!(
+            envelope["audio_base64"]
+                .as_str()
+                .is_some_and(|encoded| !encoded.is_empty()),
+            "the narration envelope carries audio_base64"
+        );
+        assert!(worker.calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn an_openai_speech_job_answers_wav_on_an_armed_host() {
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let state = armed_state(worker.clone());
+        let (status, content_type, body) = execute(
+            &state,
+            KIND_SPEECH,
+            r#"{"input":"Hello there.","voice":"af_heart"}"#,
+        )
+        .await
+        .expect("speech job executes");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("audio/wav"));
+        assert!(body.starts_with(b"RIFF"));
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_speech_job_input_naming_neither_dialect_is_a_400() {
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let state = armed_state(worker.clone());
+        let (status, _, body) = execute(&state, KIND_SPEECH, r#"{"voice":"af_heart"}"#)
+            .await
+            .expect("speech job executes");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&body).expect("error json");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("/v1/audio/speech")
+        );
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
     }
 }

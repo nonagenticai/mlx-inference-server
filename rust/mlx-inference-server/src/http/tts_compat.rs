@@ -93,6 +93,18 @@ pub async fn synthesize_compat(
     if let Err(refusal) = app.licence.authorise(&headers).await {
         return refusal;
     }
+    synthesize_compat_after_auth(app, &headers, body).await
+}
+
+/// The legacy narration work after the licence check. The sync route checks
+/// the caller's token first; the async job runner checked it when the job was
+/// submitted and executes without a token on the wire.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn synthesize_compat_after_auth(
+    app: AppState,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
     // One request budget from arrival covers both the synthesis batch and the
     // loudness premaster below (the premaster used to run outside the deadline).
     let deadline = tokio::time::Instant::now() + app.config.tts_request_timeout;
@@ -223,7 +235,7 @@ pub async fn synthesize_compat(
         }
     };
 
-    if accepts_json(&headers) {
+    if accepts_json(headers) {
         let envelope = Envelope {
             audio_base64: base64::engine::general_purpose::STANDARD.encode(&mastered.wav),
             sample_rate,
