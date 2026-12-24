@@ -47,13 +47,17 @@ use super::AppState;
 /// Kokoro's cap is this default, an engine with a tighter budget sets its own.
 pub const MAX_SPEECH_INPUT_CHARS: usize = crate::config::DEFAULT_TTS_ENGINE_MAX_CHARS;
 
-/// Total characters `/v1/audio/speech` accepts in one request.
+/// Total characters `/v1/audio/speech` accepts in one synchronous request.
 ///
 /// Chunking ([`CHUNK_TARGET_CHARS`]) divides the work into engine-sized pieces
 /// but does not bound the total, so without this a single request could occupy
-/// the engine for as long as the client likes. This is the same ceiling the
-/// legacy narration contract already enforces (`tts_compat::MAX_TEXT_CHARS`).
-pub const MAX_SPEECH_TOTAL_CHARS: usize = 10_000;
+/// the engine for as long as the client likes. Measured on mini1: 360 chars in
+/// 9.6 s (~37.5 chars/s), 700 chars in 20.8 s (~33.6 chars/s); 2400 chars is
+/// ~64-71 s, inside the 120 s speech forward budget and the 210 s request
+/// budget with margin. Longer text uses the async job path (`POST /v1/jobs`).
+/// This is the same ceiling the legacy narration contract enforces
+/// (`tts_compat::MAX_TEXT_CHARS`).
+pub const MAX_SPEECH_TOTAL_CHARS: usize = 2_400;
 
 /// Phonemes the engine accepts in one synthesis request.
 pub const MAX_SPEECH_PHONEMES: usize = 510;
@@ -97,6 +101,15 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
     if let Err(refusal) = app.licence.authorise(&headers).await {
         return refusal;
     }
+    speech_after_auth(app, &headers, body).await
+}
+
+/// The OpenAI speech work after the licence check. The sync route checks the
+/// caller's token first; the async job runner checked it when the job was
+/// submitted (the job row is authenticated) and must not re-present an empty
+/// header map to the gate.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn speech_after_auth(app: AppState, headers: &HeaderMap, body: Bytes) -> Response {
     let mut request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(err) => {
@@ -119,7 +132,9 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
     let total_chars = input.chars().count();
     if total_chars > MAX_SPEECH_TOTAL_CHARS {
         return ApiError::invalid_request(format!(
-            "input is {total_chars} characters; at most {MAX_SPEECH_TOTAL_CHARS} are accepted"
+            "input is {total_chars} characters; a synchronous request accepts at most \
+             {MAX_SPEECH_TOTAL_CHARS}. Submit longer text as an async job \
+             (POST /v1/jobs, kind speech)."
         ))
         .with_code("input_too_long")
         .with_param("input")
@@ -135,7 +150,7 @@ pub async fn speech(State(app): State<AppState>, headers: HeaderMap, body: Bytes
         request["model"] = Value::String(model);
     }
 
-    match synthesize(&app, &headers, &request, &input, Segmentation::EngineCap).await {
+    match synthesize(&app, headers, &request, &input, Segmentation::EngineCap).await {
         Ok(audio) => with_audio_headers(audio, Some(&voice)),
         Err(response) => response,
     }
@@ -298,6 +313,19 @@ pub(crate) async fn render_speech_plan(
     app: &AppState,
     plan: SpeechRequestPlan,
 ) -> Result<SpeechAudio, Response> {
+    let deadline = tokio::time::Instant::now() + app.config.tts_request_timeout;
+    render_speech_plan_until(app, plan, deadline).await
+}
+
+/// [`render_speech_plan`] against a caller-owned deadline, so work that must
+/// share the one request budget (the legacy narration route's loudness premaster)
+/// can be bounded by the same instant instead of a fresh full timeout.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn render_speech_plan_until(
+    app: &AppState,
+    plan: SpeechRequestPlan,
+    deadline: tokio::time::Instant,
+) -> Result<SpeechAudio, Response> {
     if plan.pieces.is_empty() {
         return Err(ApiError::invalid_request("input produced no audio").into_response());
     }
@@ -307,8 +335,8 @@ pub(crate) async fn render_speech_plan(
         .map(|piece| piece.request.clone())
         .collect();
     let timeout = app.config.tts_request_timeout;
-    let responses = tokio::time::timeout(
-        timeout,
+    let responses = tokio::time::timeout_at(
+        deadline,
         app.worker.forward_batch(Capability::Speech, requests),
     )
     .await

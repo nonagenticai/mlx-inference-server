@@ -407,8 +407,13 @@ mod tests {
     }
 
     fn speech_app(worker: Arc<SpeechWorker>) -> axum::Router {
+        speech_app_capped(worker, crate::config::DEFAULT_TTS_ENGINE_MAX_CHARS)
+    }
+
+    fn speech_app_capped(worker: Arc<SpeechWorker>, engine_cap: usize) -> axum::Router {
         let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
         config.auth_enabled = false;
+        config.tts_engine_max_chars = engine_cap;
         let state = AppState::new(config, worker as Arc<dyn Worker>);
         crate::http::router(state)
     }
@@ -450,10 +455,14 @@ mod tests {
     #[tokio::test]
     async fn a_long_narration_is_chunked_and_concatenated() {
         let worker = Arc::new(SpeechWorker::new(200));
-        // 120 sentences of ~40 characters: far past the 4096-character cap.
-        let input = "The quick brown fox jumps over it. ".repeat(120);
-        assert!(input.chars().count() > crate::http::audio::MAX_SPEECH_INPUT_CHARS);
-        let (status, headers, len) = speech(speech_app(worker.clone()), &input).await;
+        // 45 sentences (1620 characters): inside the 2400-character synchronous
+        // ceiling, above a 1000-character engine cap, so the engine-cap chunker
+        // splits it into several engine calls.
+        let input = "The quick brown fox jumps over it. ".repeat(45);
+        let chars = input.chars().count();
+        assert!(chars <= crate::http::audio::MAX_SPEECH_TOTAL_CHARS);
+        assert!(chars > crate::http::audio::CHUNK_TARGET_CHARS);
+        let (status, headers, len) = speech(speech_app_capped(worker.clone(), 1_000), &input).await;
         let calls = worker.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(status, 200);
         assert!(
@@ -486,6 +495,42 @@ mod tests {
         let worker = Arc::new(SpeechWorker::new(503));
         let (status, _, _) = speech(speech_app(worker), "Hello there.").await;
         assert_eq!(status, 503);
+    }
+
+    #[tokio::test]
+    async fn a_speech_request_over_the_sync_ceiling_is_a_400_naming_the_job_path() {
+        let worker = Arc::new(SpeechWorker::new(200));
+        let input = "The quick brown fox jumps over it. ".repeat(70);
+        assert!(input.chars().count() > crate::http::audio::MAX_SPEECH_TOTAL_CHARS);
+        let body = serde_json::json!({ "input": input, "voice": "af_heart" }).to_string();
+        let response = speech_app(worker.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("error json");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(parsed["error"]["code"], "input_too_long");
+        let message = parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("/v1/jobs"),
+            "the refusal must name the async job path, got: {message}"
+        );
+        assert_eq!(
+            worker.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the cap answers before any engine call"
+        );
     }
 
     /// Hands the clip back untouched and claims the reference's figures, so the
@@ -634,12 +679,15 @@ mod tests {
         let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
         config.auth_enabled = false;
         config.tts_request_timeout = std::time::Duration::from_millis(80);
+        config.tts_engine_max_chars = 600;
         let worker: Arc<dyn Worker> = Arc::new(SlowSpeechWorker);
         let router = crate::http::router(AppState::new(config, worker));
         let started = std::time::Instant::now();
-        // Past the engine cap, so the request is split into several pieces: one
-        // deadline bounds the whole request, not one per-piece wait.
-        let input = "The quick brown fox jumps over it. ".repeat(140);
+        // Inside the 2400-character sync ceiling, past the 600-character engine
+        // cap: the request is split into several pieces, and one deadline bounds
+        // the whole request, not one per-piece wait.
+        let input = "The quick brown fox jumps over it. ".repeat(45);
+        assert!(input.chars().count() <= crate::http::audio::MAX_SPEECH_TOTAL_CHARS);
         let (status, _, _) = speech(router, &input).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert!(

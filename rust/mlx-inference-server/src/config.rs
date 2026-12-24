@@ -63,6 +63,12 @@ pub const DEFAULT_OCR_MAX_PAGES: u32 = 500;
 pub const DEFAULT_PDFTOPPM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time one OCR page generation gets before the request fails.
 pub const DEFAULT_OCR_PAGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Overall deadline for one `/v1/ocr` request (and for one async OCR job): the
+/// page loop previously had no overall bound and could run pages x page timeout.
+/// 900 s sits above the per-page 900 s host setting so a single page keeps its
+/// full budget, below the gateway's 960 s upstream timeout and the 1020 s Envoy
+/// /ocr/ route timeout (each + 60 s margin).
+pub const DEFAULT_OCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
 /// Time a chat request waits for the engine's response headers.
 ///
 /// This is time-to-headers only: the engine streams the body after that, and a
@@ -79,10 +85,11 @@ pub const DEFAULT_MLXCEL_WATCHDOG_KILL: Duration = Duration::from_secs(10);
 /// budget with `MLXCEL_SPEECH_TIMEOUT_SECS`.
 pub const DEFAULT_MLXCEL_SPEECH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Overall budget for one speech request: GPU-lock wait plus every engine
-/// piece the request is chunked into. The shortest caller gives up at 180 s,
-/// so 150 s leaves a margin to return a clean 504 instead of a dropped
-/// connection; the conveyor's 600 s budget has more room still.
-pub const DEFAULT_TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
+/// piece the request is chunked into. The previous 150 s equalled 30 s lock
+/// wait + 120 s speech forward with zero margin; 210 s adds 60 s margin. The
+/// deployed agent caller waits 330 s and the Envoy /tts/ route 270 s, and a
+/// long request goes to the async job path instead.
+pub const DEFAULT_TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(210);
 /// The provider name the speech routes report and validate by default.
 pub const DEFAULT_TTS_PROVIDER: &str = "kokoro";
 /// The default voice when a caller names none (`af_heart` for Kokoro).
@@ -196,6 +203,9 @@ pub struct Config {
     pub pdftoppm_timeout: Duration,
     /// `OCR_PAGE_TIMEOUT_SECS`: time one page's generation gets.
     pub ocr_page_timeout: Duration,
+    /// `OCR_REQUEST_TIMEOUT_SECS`: overall deadline for one OCR request (the
+    /// whole page loop), and the async OCR job ceiling.
+    pub ocr_request_timeout: Duration,
     /// `TTS_PROVIDER`: the speech provider name this host serves, echoed in
     /// the narration envelope and `X-TTS-Provider` header.
     pub tts_provider: String,
@@ -358,6 +368,8 @@ impl Config {
             parse_seconds(env, "PDFTOPPM_TIMEOUT_SECS", DEFAULT_PDFTOPPM_TIMEOUT)?;
         let ocr_page_timeout =
             parse_seconds(env, "OCR_PAGE_TIMEOUT_SECS", DEFAULT_OCR_PAGE_TIMEOUT)?;
+        let ocr_request_timeout =
+            parse_seconds(env, "OCR_REQUEST_TIMEOUT_SECS", DEFAULT_OCR_REQUEST_TIMEOUT)?;
         let mlxcel_speech_timeout = {
             let timeout = parse_seconds(
                 env,
@@ -516,6 +528,7 @@ impl Config {
             ocr_max_pages,
             pdftoppm_timeout,
             ocr_page_timeout,
+            ocr_request_timeout,
             tts_provider,
             tts_default_voice,
             tts_accepted_providers,
@@ -813,6 +826,8 @@ mod tests {
         assert_eq!(cfg.ocr_max_pages, DEFAULT_OCR_MAX_PAGES);
         assert_eq!(cfg.pdftoppm_timeout, DEFAULT_PDFTOPPM_TIMEOUT);
         assert_eq!(cfg.ocr_page_timeout, DEFAULT_OCR_PAGE_TIMEOUT);
+        assert_eq!(cfg.ocr_request_timeout, DEFAULT_OCR_REQUEST_TIMEOUT);
+        assert_eq!(cfg.tts_request_timeout, DEFAULT_TTS_REQUEST_TIMEOUT);
         assert_eq!(cfg.mlxcel_generate_timeout, DEFAULT_MLXCEL_GENERATE_TIMEOUT);
         assert_eq!(cfg.mlxcel_tokenize_timeout, DEFAULT_MLXCEL_TOKENIZE_TIMEOUT);
         assert_eq!(cfg.mlxcel_watchdog_kill, DEFAULT_MLXCEL_WATCHDOG_KILL);

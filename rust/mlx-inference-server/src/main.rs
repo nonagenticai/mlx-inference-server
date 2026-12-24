@@ -71,7 +71,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_handle = Arc::clone(&worker);
     let worker: Arc<dyn Worker> = worker;
 
-    let app = router(AppState::new(config.clone(), worker));
+    let mut state = AppState::new(config.clone(), worker);
+    match mlx_inference_server::jobs::connect_from_env().await {
+        Ok(Some(jobs)) => {
+            tracing::info!(kinds = ?jobs.kinds(), "async jobs enabled");
+            state = state.with_jobs(Some(Arc::new(jobs)));
+        }
+        Ok(None) => {}
+        Err(err) => tracing::error!(error = %err, "async jobs disabled (sync routes unaffected)"),
+    }
+    mlx_inference_server::jobs::start(state.clone());
+    let app = router(state);
 
     // Phase 1: stop accepting and let in-flight responses finish, bounded by
     // SHUTDOWN_GRACE_SECS. Phase 2: stop the engine and wait for it to exit.
