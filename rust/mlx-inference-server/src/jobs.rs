@@ -432,9 +432,16 @@ async fn execute(
             Err(err) => err.into_response(),
         },
         KIND_IMAGE => {
+            // The image handler forwards the request Content-Type to the engine
+            // sidecar; a job has no caller headers, so name JSON explicitly.
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                "application/json".parse().expect("static header"),
+            );
             capabilities::image_generations(
                 State(app.clone()),
-                HeaderMap::new(),
+                headers,
                 Bytes::from(input.to_owned()),
             )
             .await
@@ -646,7 +653,7 @@ mod tests {
             Err(WorkerError::Unavailable("not a chat worker".to_owned()))
         }
         fn capabilities(&self) -> &[Capability] {
-            &[Capability::Speech]
+            &[Capability::Speech, Capability::Image]
         }
         async fn ping(&self) -> Result<(), WorkerError> {
             Ok(())
@@ -659,13 +666,20 @@ mod tests {
             capability: Capability,
             request: EngineRequest,
         ) -> Result<EngineResponse, WorkerError> {
-            assert_eq!(capability, Capability::Speech);
+            assert!(matches!(capability, Capability::Speech | Capability::Image));
             assert_eq!(
                 request.content_type.as_deref(),
                 Some("application/json"),
                 "the engine sidecar needs the JSON content type"
             );
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if capability == Capability::Image {
+                return Ok(EngineResponse {
+                    status: 200,
+                    content_type: Some("application/json".to_owned()),
+                    body: Bytes::from_static(br#"{"data":[{"b64_json":"AAAA"}]}"#),
+                });
+            }
             Ok(EngineResponse {
                 status: 200,
                 content_type: Some("audio/wav".to_owned()),
@@ -765,6 +779,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type.as_deref(), Some("audio/wav"));
         assert!(body.starts_with(b"RIFF"));
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_image_job_answers_with_the_json_content_type_on_the_engine() {
+        let worker = Arc::new(SpeechWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let state = armed_state(worker.clone());
+        let (status, content_type, body) = execute(&state, KIND_IMAGE, r#"{"prompt":"a wave"}"#)
+            .await
+            .expect("image job executes");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let answer: Value = serde_json::from_slice(&body).expect("image json");
+        assert!(answer["data"][0]["b64_json"].is_string());
         assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     }
 
