@@ -175,6 +175,67 @@ impl Metrics {
         body
     }
 
+    /// Render the Prometheus body including the async-job families for a host
+    /// with the job subsystem (`None` leaves the body byte-identical to a host
+    /// without jobs — the golden `/metrics` contract).
+    pub fn render_with_jobs(
+        &self,
+        worker: &WorkerSnapshot,
+        jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
+    ) -> String {
+        let mut body = self.render_with(worker);
+        let Some(jobs) = jobs else {
+            return body;
+        };
+        body.push_str(
+            "# HELP mlx_inference_async_jobs Jobs currently queued or running, by kind and status.\n",
+        );
+        body.push_str("# TYPE mlx_inference_async_jobs gauge\n");
+        for (kind, m) in jobs {
+            let kind = label_value(kind);
+            let _ = writeln!(
+                body,
+                "mlx_inference_async_jobs{{kind=\"{kind}\",status=\"queued\"}} {}",
+                m.queued
+            );
+            let _ = writeln!(
+                body,
+                "mlx_inference_async_jobs{{kind=\"{kind}\",status=\"running\"}} {}",
+                m.running
+            );
+        }
+        body.push_str(
+            "# HELP mlx_inference_async_oldest_queued_seconds Age in seconds of the oldest queued job, by kind (0 when none).\n",
+        );
+        body.push_str("# TYPE mlx_inference_async_oldest_queued_seconds gauge\n");
+        for (kind, m) in jobs {
+            let _ = writeln!(
+                body,
+                "mlx_inference_async_oldest_queued_seconds{{kind=\"{}\"}} {}",
+                label_value(kind),
+                format_g(m.oldest_queued_seconds)
+            );
+        }
+        body.push_str(
+            "# HELP mlx_inference_async_jobs_finished_total Jobs finished by this process, by kind and outcome.\n",
+        );
+        body.push_str("# TYPE mlx_inference_async_jobs_finished_total counter\n");
+        for (kind, m) in jobs {
+            let kind = label_value(kind);
+            for (outcome, value) in [
+                ("succeeded", m.succeeded_total),
+                ("failed", m.failed_total),
+                ("cancelled", m.cancelled_total),
+            ] {
+                let _ = writeln!(
+                    body,
+                    "mlx_inference_async_jobs_finished_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {value}"
+                );
+            }
+        }
+        body
+    }
+
     fn lock_gauges(&self) -> MutexGuard<'_, Gauges> {
         self.gauges.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -184,6 +245,14 @@ impl Metrics {
 /// is rendered exactly like Python's `f"{float(value):g}"`.
 fn prometheus_value(value: Option<f64>) -> String {
     format_g(value.unwrap_or(0.0))
+}
+
+/// Escape a Prometheus label value (`\\`, `"`, newline).
+fn label_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// Python's `round(value, decimals)` for a finite `f64`.
@@ -295,6 +364,41 @@ mod tests {
         assert!(body.contains("\nmlx_inference_idle_wakes_total 0\n"));
         assert!(body.contains("\nmlx_inference_idle_wake_seconds 0\n"));
         assert!(body.contains("\nmlx_inference_worker_sleeping 0\n"));
+    }
+
+    #[test]
+    fn async_job_families_render_for_a_job_host() {
+        use crate::jobs::JobKindMetrics;
+        let metrics = Metrics::new();
+        let jobs = vec![(
+            "image".to_owned(),
+            JobKindMetrics {
+                queued: 2,
+                running: 1,
+                oldest_queued_seconds: 12.5,
+                succeeded_total: 3,
+                failed_total: 1,
+                cancelled_total: 4,
+            },
+        )];
+        let body = metrics.render_with_jobs(&WorkerSnapshot::default(), Some(&jobs));
+        assert!(body.contains("mlx_inference_async_jobs{kind=\"image\",status=\"queued\"} 2\n"));
+        assert!(body.contains("mlx_inference_async_jobs{kind=\"image\",status=\"running\"} 1\n"));
+        assert!(body.contains("mlx_inference_async_oldest_queued_seconds{kind=\"image\"} 12.5\n"));
+        assert!(body.contains(
+            "mlx_inference_async_jobs_finished_total{kind=\"image\",outcome=\"succeeded\"} 3\n"
+        ));
+        assert!(body.contains(
+            "mlx_inference_async_jobs_finished_total{kind=\"image\",outcome=\"failed\"} 1\n"
+        ));
+        assert!(body.contains(
+            "mlx_inference_async_jobs_finished_total{kind=\"image\",outcome=\"cancelled\"} 4\n"
+        ));
+        // No jobs => the body is exactly the reference body.
+        assert_eq!(
+            metrics.render_with_jobs(&WorkerSnapshot::default(), None),
+            metrics.render_with(&WorkerSnapshot::default())
+        );
     }
 
     #[test]

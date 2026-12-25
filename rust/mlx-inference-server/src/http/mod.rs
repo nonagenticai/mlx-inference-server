@@ -233,7 +233,11 @@ pub fn router(state: AppState) -> Router {
         .merge(capabilities::capability_routes(&state))
         .merge(stats_routes)
         // `/metrics` is guarded by the JWT middleware only.
-        .merge(stats::metrics_only_routes(metrics, Some(worker)))
+        .merge(stats::metrics_only_routes(
+            metrics,
+            Some(worker),
+            state.jobs.clone(),
+        ))
         .merge(ui::ui_routes(state.config.static_dir.clone()))
         .layer(cors)
         .layer(jwt_layer(jwt))
