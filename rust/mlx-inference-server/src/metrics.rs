@@ -236,6 +236,68 @@ impl Metrics {
         body
     }
 
+    /// Render the full `/metrics` body: the reference families, the idle-park
+    /// families, the async-job families (`None` on a host without jobs) and the
+    /// shared GPU-lock families (`None` on a host without `GPU_LOCK_FILE`).
+    /// Every optional family is rendered ONLY when configured, so a host
+    /// without that subsystem keeps the golden `/metrics` contract byte-exact.
+    pub fn render_full(
+        &self,
+        worker: &WorkerSnapshot,
+        jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
+        gpu_lock: Option<&crate::gpu_lock::GpuLockSnapshot>,
+    ) -> String {
+        let mut body = self.render_with_jobs(worker, jobs);
+        let Some(lock) = gpu_lock else {
+            return body;
+        };
+        body.push_str(
+            "# HELP mlx_inference_gpu_lock_wait_seconds Time spent waiting for the shared cross-process GPU lock, in seconds.\n",
+        );
+        body.push_str("# TYPE mlx_inference_gpu_lock_wait_seconds histogram\n");
+        for (bound, count) in &lock.wait_buckets {
+            let _ = writeln!(
+                body,
+                "mlx_inference_gpu_lock_wait_seconds_bucket{{le=\"{}\"}} {count}",
+                format_g(*bound)
+            );
+        }
+        let _ = writeln!(
+            body,
+            "mlx_inference_gpu_lock_wait_seconds_bucket{{le=\"+Inf\"}} {}",
+            lock.wait_seconds_count
+        );
+        let _ = writeln!(
+            body,
+            "mlx_inference_gpu_lock_wait_seconds_sum {}",
+            format_g(lock.wait_seconds_sum)
+        );
+        let _ = writeln!(
+            body,
+            "mlx_inference_gpu_lock_wait_seconds_count {}",
+            lock.wait_seconds_count
+        );
+        body.push_str(
+            "# HELP mlx_inference_gpu_lock_timeouts_total Requests that gave up waiting for the shared GPU lock (503 gpu-busy).\n",
+        );
+        body.push_str("# TYPE mlx_inference_gpu_lock_timeouts_total counter\n");
+        let _ = writeln!(
+            body,
+            "mlx_inference_gpu_lock_timeouts_total {}",
+            lock.timeouts_total
+        );
+        body.push_str(
+            "# HELP mlx_inference_gpu_lock_errors_total GPU lock open/lock failures; the request proceeded without the lock (fail open).\n",
+        );
+        body.push_str("# TYPE mlx_inference_gpu_lock_errors_total counter\n");
+        let _ = writeln!(
+            body,
+            "mlx_inference_gpu_lock_errors_total {}",
+            lock.errors_total
+        );
+        body
+    }
+
     fn lock_gauges(&self) -> MutexGuard<'_, Gauges> {
         self.gauges.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -399,6 +461,34 @@ mod tests {
             metrics.render_with_jobs(&WorkerSnapshot::default(), None),
             metrics.render_with(&WorkerSnapshot::default())
         );
+    }
+
+    #[test]
+    fn gpu_lock_families_render_only_when_a_lock_is_configured() {
+        use crate::gpu_lock::GpuLockSnapshot;
+        let metrics = Metrics::new();
+        let worker = WorkerSnapshot::default();
+        // No lock snapshot => byte-identical to the no-lock body.
+        assert_eq!(
+            metrics.render_full(&worker, None, None),
+            metrics.render_with_jobs(&worker, None)
+        );
+        let snapshot = GpuLockSnapshot {
+            wait_buckets: vec![(0.1, 1), (0.5, 2), (1.0, 2)],
+            wait_seconds_sum: 0.75,
+            wait_seconds_count: 2,
+            timeouts_total: 1,
+            errors_total: 3,
+        };
+        let body = metrics.render_full(&worker, None, Some(&snapshot));
+        assert!(body.contains("mlx_inference_gpu_lock_wait_seconds_bucket{le=\"0.1\"} 1\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_wait_seconds_bucket{le=\"0.5\"} 2\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_wait_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_wait_seconds_sum 0.75\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_wait_seconds_count 2\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_timeouts_total 1\n"));
+        assert!(body.contains("mlx_inference_gpu_lock_errors_total 3\n"));
+        assert!(body.contains("# TYPE mlx_inference_gpu_lock_wait_seconds histogram\n"));
     }
 
     #[test]

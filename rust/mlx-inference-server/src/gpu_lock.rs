@@ -23,6 +23,7 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
@@ -34,11 +35,90 @@ pub const WAIT_ENV: &str = "GPU_LOCK_WAIT_SECS";
 /// Wait used when [`WAIT_ENV`] is absent or unparseable.
 pub const DEFAULT_WAIT_SECS: u64 = 300;
 
+/// Upper bounds (seconds) of the GPU-lock wait histogram buckets. They line up
+/// with the caller budgets the lock sits inside: the 60 s mini2 lock wait, the
+/// 300 s host default, and the 600 s+ image/SVG ceilings.
+pub const WAIT_BUCKETS: &[f64] = &[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
+
+/// Point-in-time GPU-lock observability for `/metrics`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuLockSnapshot {
+    /// Cumulative bucket counts: `(upper_bound_seconds, count)` for each of
+    /// [`WAIT_BUCKETS`]. The `+Inf` bucket is [`Self::wait_seconds_count`].
+    pub wait_buckets: Vec<(f64, u64)>,
+    pub wait_seconds_sum: f64,
+    pub wait_seconds_count: u64,
+    pub timeouts_total: u64,
+    pub errors_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct LockCounters {
+    buckets: [u64; WAIT_BUCKETS.len()],
+    wait_seconds_sum: f64,
+    wait_seconds_count: u64,
+    timeouts_total: u64,
+    errors_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct GpuLockMetrics {
+    inner: Mutex<LockCounters>,
+}
+
+impl GpuLockMetrics {
+    fn lock(&self) -> MutexGuard<'_, LockCounters> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record one completed acquisition wait (acquired or timed out).
+    fn record_wait(&self, waited: Duration) {
+        let secs = waited.as_secs_f64();
+        let mut counters = self.lock();
+        counters.wait_seconds_sum += secs;
+        counters.wait_seconds_count = counters.wait_seconds_count.saturating_add(1);
+        for (index, bound) in WAIT_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                counters.buckets[index] = counters.buckets[index].saturating_add(1);
+            }
+        }
+    }
+
+    fn record_timeout(&self, waited: Duration) {
+        {
+            let mut counters = self.lock();
+            counters.timeouts_total = counters.timeouts_total.saturating_add(1);
+        }
+        self.record_wait(waited);
+    }
+
+    fn record_error(&self) {
+        let mut counters = self.lock();
+        counters.errors_total = counters.errors_total.saturating_add(1);
+    }
+
+    fn snapshot(&self) -> GpuLockSnapshot {
+        let counters = self.lock();
+        GpuLockSnapshot {
+            wait_buckets: WAIT_BUCKETS
+                .iter()
+                .copied()
+                .zip(counters.buckets.iter().copied())
+                .collect(),
+            wait_seconds_sum: counters.wait_seconds_sum,
+            wait_seconds_count: counters.wait_seconds_count,
+            timeouts_total: counters.timeouts_total,
+            errors_total: counters.errors_total,
+        }
+    }
+}
+
 /// A host-wide advisory GPU lock, optionally disabled.
 #[derive(Debug, Clone)]
 pub struct GpuLock {
     path: Option<PathBuf>,
     wait: Duration,
+    metrics: Arc<GpuLockMetrics>,
 }
 
 impl GpuLock {
@@ -47,6 +127,7 @@ impl GpuLock {
         Self {
             path: None,
             wait: Duration::ZERO,
+            metrics: Arc::new(GpuLockMetrics::default()),
         }
     }
 
@@ -55,6 +136,7 @@ impl GpuLock {
         Self {
             path: Some(path.into()),
             wait,
+            metrics: Arc::new(GpuLockMetrics::default()),
         }
     }
 
@@ -88,7 +170,15 @@ impl GpuLock {
         Self {
             path,
             wait: Duration::from_secs(wait_secs),
+            metrics: Arc::new(GpuLockMetrics::default()),
         }
+    }
+
+    /// `/metrics` snapshot of the wait histogram and timeout/error counters.
+    /// `None` when the lock is disabled (unset `GPU_LOCK_FILE`), so a host
+    /// without a cross-process lock keeps the golden `/metrics` body.
+    pub fn snapshot(&self) -> Option<GpuLockSnapshot> {
+        self.enabled().then(|| self.metrics.snapshot())
     }
 
     /// Whether cross-process serialization is enabled.
@@ -110,15 +200,18 @@ impl GpuLock {
         let Some(path) = &self.path else {
             return Ok(None);
         };
-        let deadline = Instant::now() + self.wait;
+        let started = Instant::now();
+        let deadline = started + self.wait;
         loop {
             match open_and_try_lock(path) {
                 Ok(Some(file)) => {
+                    self.metrics.record_wait(started.elapsed());
                     debug!(path = %path.display(), "acquired cross-process GPU lock");
                     return Ok(Some(GpuLockGuard { _file: file }));
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        self.metrics.record_timeout(started.elapsed());
                         return Err(GpuLockTimeout {
                             path: path.clone(),
                             waited_secs: self.wait.as_secs(),
@@ -127,6 +220,7 @@ impl GpuLock {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(err) => {
+                    self.metrics.record_error();
                     warn!(
                         path = %path.display(),
                         error = %err,
@@ -274,5 +368,78 @@ mod tests {
         drop(guard);
         let acquired = waiter.await.expect("join").expect("eventually acquired");
         assert!(acquired.is_some());
+    }
+
+    #[test]
+    fn a_disabled_lock_has_no_metrics_snapshot() {
+        assert!(GpuLock::disabled().snapshot().is_none());
+        assert!(
+            GpuLock::from_env_value(None, None).snapshot().is_none(),
+            "unset GPU_LOCK_FILE keeps /metrics byte-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquisitions_and_timeouts_are_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let first = GpuLock::new(&path, Duration::from_secs(1));
+        let second = GpuLock::new(&path, Duration::from_millis(120));
+
+        let guard = first
+            .acquire()
+            .await
+            .expect("first acquires")
+            .expect("guard");
+        let first_snapshot = first.snapshot().expect("enabled lock has a snapshot");
+        assert_eq!(first_snapshot.wait_seconds_count, 1);
+        assert_eq!(first_snapshot.timeouts_total, 0);
+        assert_eq!(first_snapshot.errors_total, 0);
+        assert_eq!(first_snapshot.wait_buckets.len(), WAIT_BUCKETS.len());
+        assert_eq!(
+            first_snapshot.wait_buckets.last().expect("last bucket").1,
+            1
+        );
+
+        // The second lock is held by the first: its bounded wait expires.
+        let err = second.acquire().await.expect_err("held by first");
+        assert_eq!(err.waited_secs, 0);
+        let second_snapshot = second.snapshot().expect("enabled lock has a snapshot");
+        assert_eq!(second_snapshot.wait_seconds_count, 1);
+        assert_eq!(second_snapshot.timeouts_total, 1);
+        assert!(second_snapshot.wait_seconds_sum >= 0.1);
+        assert_eq!(
+            second_snapshot.wait_buckets[0].1, 0,
+            "120 ms wait is not <= 0.1 s"
+        );
+        assert_eq!(
+            second_snapshot.wait_buckets[1].1, 1,
+            "120 ms wait is <= 0.5 s"
+        );
+
+        // Once released the original holder's next acquisition succeeds.
+        drop(guard);
+        assert!(first.acquire().await.expect("acquires").is_some());
+        // The second lock's own metrics are still its own; the first shares
+        // the lock's Arc with its clones.
+        let first_again = first.snapshot().expect("snapshot");
+        assert_eq!(first_again.wait_seconds_count, 2);
+        assert_eq!(first_again.timeouts_total, 0);
+    }
+
+    #[test]
+    fn an_unusable_lock_path_counts_an_error_and_fails_open() {
+        // A directory cannot be opened as a lock file: fail open, count the error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = GpuLock::new(dir.path(), Duration::from_secs(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(lock.acquire());
+        assert!(outcome.expect("fails open").is_none());
+        let snapshot = lock.snapshot().expect("snapshot");
+        assert_eq!(snapshot.errors_total, 1);
+        assert_eq!(snapshot.wait_seconds_count, 0);
     }
 }
