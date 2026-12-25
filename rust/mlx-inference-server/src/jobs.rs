@@ -56,6 +56,8 @@ const MAX_RESULT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 2_000;
 /// How often the idle worker also sweeps expired rows.
 const CLEANUP_EVERY: Duration = Duration::from_secs(30);
+/// How often the idle loop refreshes the job metrics from the database.
+const METRICS_REFRESH: Duration = Duration::from_secs(5);
 
 /// Idempotent schema: the service owns its database.
 const SCHEMA_SQL: &str = "\
@@ -120,12 +122,106 @@ impl JobView {
     }
 }
 
+/// One kind's job state as `/metrics` renders it. Queue gauges come from a
+/// database snapshot; the outcome counters count jobs THIS process finished.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobKindMetrics {
+    pub queued: u64,
+    pub running: u64,
+    /// Age in seconds of the oldest `queued` row (0 when the queue is empty).
+    pub oldest_queued_seconds: f64,
+    pub succeeded_total: u64,
+    pub failed_total: u64,
+    pub cancelled_total: u64,
+}
+
+/// Async-job gauges and counters per kind, rendered by `GET /metrics`.
+#[derive(Debug, Default)]
+pub struct JobMetrics {
+    kinds: std::sync::Mutex<std::collections::BTreeMap<String, JobKindMetrics>>,
+}
+
+impl JobMetrics {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, JobKindMetrics>> {
+        self.kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the queue gauges with one database snapshot, keeping the
+    /// in-process outcome counters of every kind already seen.
+    pub async fn refresh(&self, pool: &PgPool, kinds: &[String]) -> Result<(), sqlx::Error> {
+        let now = now_secs();
+        let rows = sqlx::query(
+            "SELECT kind, status, count(*)::bigint AS n, min(created_at) AS oldest
+               FROM async_job
+              WHERE status IN ('queued', 'running')
+              GROUP BY kind, status",
+        )
+        .fetch_all(pool)
+        .await?;
+        let mut fresh: std::collections::BTreeMap<String, JobKindMetrics> = kinds
+            .iter()
+            .cloned()
+            .map(|k| (k, JobKindMetrics::default()))
+            .collect();
+        for row in rows {
+            let kind: String = row.try_get("kind")?;
+            let status: String = row.try_get("status")?;
+            let count: i64 = row.try_get("n")?;
+            let oldest: Option<i64> = row.try_get("oldest")?;
+            let entry = fresh.entry(kind).or_default();
+            match status.as_str() {
+                "queued" => {
+                    entry.queued = count.max(0) as u64;
+                    entry.oldest_queued_seconds =
+                        oldest.map(|at| (now - at).max(0) as f64).unwrap_or(0.0);
+                }
+                "running" => entry.running = count.max(0) as u64,
+                _ => {}
+            }
+        }
+        let mut inner = self.lock();
+        for (kind, entry) in fresh.iter_mut() {
+            if let Some(prev) = inner.get(kind) {
+                entry.succeeded_total = prev.succeeded_total;
+                entry.failed_total = prev.failed_total;
+                entry.cancelled_total = prev.cancelled_total;
+            }
+        }
+        *inner = fresh;
+        Ok(())
+    }
+
+    /// Count one finished job by the status the row was stored with.
+    fn record_outcome(&self, kind: &str, stored_status: &str) {
+        let mut inner = self.lock();
+        let entry = inner.entry(kind.to_owned()).or_default();
+        match stored_status {
+            "succeeded" => entry.succeeded_total += 1,
+            "cancelled" => entry.cancelled_total += 1,
+            _ => entry.failed_total += 1,
+        }
+    }
+
+    /// A copy of every kind's current values for the `/metrics` renderer.
+    pub fn snapshot(&self) -> Vec<(String, JobKindMetrics)> {
+        self.lock()
+            .iter()
+            .map(|(kind, m)| (kind.clone(), m.clone()))
+            .collect()
+    }
+}
+
 /// The job subsystem: pool, kinds this host claims, and ceilings.
 pub struct Jobs {
     pool: PgPool,
     kinds: Vec<String>,
     retention: Duration,
     timeouts: HashMap<String, Duration>,
+    metrics: Arc<JobMetrics>,
 }
 
 /// Read `JOBS_DATABASE_URL`, `ASYNC_JOBS_KINDS`, `JOBS_RETENTION_SECS` and the
@@ -180,6 +276,7 @@ pub async fn connect_from_env() -> Result<Option<Jobs>, String> {
         kinds,
         retention,
         timeouts,
+        metrics: Arc::new(JobMetrics::default()),
     }))
 }
 
@@ -213,6 +310,10 @@ fn now_secs() -> i64 {
 impl Jobs {
     pub fn kinds(&self) -> &[String] {
         &self.kinds
+    }
+
+    pub fn metrics(&self) -> &Arc<JobMetrics> {
+        &self.metrics
     }
 
     pub fn timeout_for(&self, kind: &str) -> Duration {
@@ -367,17 +468,18 @@ impl Jobs {
         status: &str,
         result: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<Option<String>, sqlx::Error> {
         let now = now_secs();
         let expires = now + self.retention.as_secs() as i64;
-        sqlx::query(
+        let row = sqlx::query(
             "UPDATE async_job
                 SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
                     result = CASE WHEN cancel_requested THEN NULL ELSE $3 END,
                     error = CASE WHEN cancel_requested THEN 'cancelled by caller' ELSE $4 END,
                     finished_at = $5,
                     expires_at = $6
-              WHERE id = $1 AND status = 'running'",
+              WHERE id = $1 AND status = 'running'
+             RETURNING status",
         )
         .bind(id)
         .bind(status)
@@ -385,9 +487,28 @@ impl Jobs {
         .bind(error)
         .bind(now)
         .bind(expires)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(match row {
+            Some(row) => Some(row.try_get("status")?),
+            None => None,
+        })
+    }
+
+    /// Finish a job and count its stored outcome for `/metrics`.
+    async fn record_finish(
+        &self,
+        job: &ClaimedJob,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        context: &str,
+    ) {
+        match self.finish(&job.id, status, result, error).await {
+            Ok(Some(stored)) => self.metrics.record_outcome(&job.kind, &stored),
+            Ok(None) => {}
+            Err(err) => tracing::error!(job = %job.id, error = %err, "{context}"),
+        }
     }
 
     /// Run one claimed job under its kind's ceiling, call the same handler the
@@ -398,14 +519,24 @@ impl Jobs {
         match outcome {
             Err(_) => {
                 let message = format!("job_timeout: did not finish within {timeout:?}");
-                if let Err(err) = self.finish(&job.id, "failed", None, Some(&message)).await {
-                    tracing::error!(job = %job.id, error = %err, "recording job timeout failed");
-                }
+                self.record_finish(
+                    &job,
+                    "failed",
+                    None,
+                    Some(&message),
+                    "recording job timeout failed",
+                )
+                .await;
             }
             Ok(Err(message)) => {
-                if let Err(err) = self.finish(&job.id, "failed", None, Some(&message)).await {
-                    tracing::error!(job = %job.id, error = %err, "recording job failure failed");
-                }
+                self.record_finish(
+                    &job,
+                    "failed",
+                    None,
+                    Some(&message),
+                    "recording job failure failed",
+                )
+                .await;
             }
             Ok(Ok((status, content_type, body))) => {
                 let encoded = STANDARD.encode(&body);
@@ -416,21 +547,28 @@ impl Jobs {
                 })
                 .to_string();
                 if status.is_success() {
-                    if let Err(err) = self.finish(&job.id, "succeeded", Some(&result), None).await {
-                        tracing::error!(job = %job.id, error = %err, "recording job success failed");
-                    }
+                    self.record_finish(
+                        &job,
+                        "succeeded",
+                        Some(&result),
+                        None,
+                        "recording job success failed",
+                    )
+                    .await;
                 } else {
                     let text: String = String::from_utf8_lossy(&body)
                         .chars()
                         .take(MAX_ERROR_CHARS)
                         .collect();
                     let error = format!("HTTP {}: {text}", status.as_u16());
-                    if let Err(err) = self
-                        .finish(&job.id, "failed", Some(&result), Some(&error))
-                        .await
-                    {
-                        tracing::error!(job = %job.id, error = %err, "recording job failure failed");
-                    }
+                    self.record_finish(
+                        &job,
+                        "failed",
+                        Some(&result),
+                        Some(&error),
+                        "recording job failure failed",
+                    )
+                    .await;
                 }
             }
         }
@@ -535,10 +673,31 @@ pub fn start(app: AppState) {
         if let Err(err) = jobs.recover().await {
             tracing::error!(error = %err, "async job recovery failed");
         }
+        if let Err(err) = jobs.metrics.refresh(&jobs.pool, &jobs.kinds).await {
+            tracing::warn!(error = %err, "async job metrics refresh failed");
+        }
         let mut last_cleanup = std::time::Instant::now();
+        let mut last_metrics = std::time::Instant::now();
         loop {
+            if last_metrics.elapsed() >= METRICS_REFRESH {
+                last_metrics = std::time::Instant::now();
+                if let Err(err) = jobs.metrics.refresh(&jobs.pool, &jobs.kinds).await {
+                    tracing::warn!(error = %err, "async job metrics refresh failed");
+                }
+            }
             match jobs.claim().await {
-                Ok(Some(job)) => jobs.run_claimed(&app, job).await,
+                Ok(Some(job)) => {
+                    // The claim flipped queued -> running: refresh the gauges so
+                    // a long job's `running` state shows while it runs.
+                    if let Err(err) = jobs.metrics.refresh(&jobs.pool, &jobs.kinds).await {
+                        tracing::warn!(error = %err, "async job metrics refresh failed");
+                    }
+                    jobs.run_claimed(&app, job).await;
+                    if let Err(err) = jobs.metrics.refresh(&jobs.pool, &jobs.kinds).await {
+                        tracing::warn!(error = %err, "async job metrics refresh failed");
+                    }
+                    last_metrics = std::time::Instant::now();
+                }
                 Ok(None) => {
                     if last_cleanup.elapsed() >= CLEANUP_EVERY {
                         last_cleanup = std::time::Instant::now();
@@ -901,6 +1060,7 @@ mod tests {
             kinds: vec![KIND_SPEECH.to_owned()],
             retention: Duration::from_secs(3600),
             timeouts: HashMap::from([(KIND_SPEECH.to_owned(), Duration::from_secs(30))]),
+            metrics: Arc::new(JobMetrics::default()),
         })
     }
 
@@ -1094,6 +1254,52 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn job_metrics_snapshot_the_queue_and_count_outcomes() {
+        let Some(jobs) = test_jobs().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM async_job WHERE tenant_id = 'metrics-test'")
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let id = jobs
+            .enqueue(KIND_SPEECH, "{}", "metrics-test")
+            .await
+            .expect("enqueue a queued row");
+        jobs.metrics
+            .refresh(&jobs.pool, &jobs.kinds)
+            .await
+            .expect("refresh the job metrics");
+        let snapshot = jobs.metrics.snapshot();
+        let speech = snapshot
+            .iter()
+            .find(|(kind, _)| kind == KIND_SPEECH)
+            .map(|(_, m)| m.clone())
+            .expect("the host's kind is in the snapshot");
+        assert!(speech.queued >= 1, "the queued row is counted: {speech:?}");
+        assert!(
+            speech.oldest_queued_seconds >= 0.0,
+            "the oldest queued age is a real age"
+        );
+        // A bare future row so the finished counters can be asserted exactly on
+        // a fresh metrics cell, independent of other tests' writes.
+        let fresh = JobMetrics::default();
+        fresh.record_outcome(KIND_SPEECH, "succeeded");
+        fresh.record_outcome(KIND_SPEECH, "failed");
+        fresh.record_outcome(KIND_SPEECH, "cancelled");
+        let m = fresh.snapshot().remove(0).1;
+        assert_eq!(
+            (m.succeeded_total, m.failed_total, m.cancelled_total),
+            (1, 1, 1)
+        );
+        sqlx::query("DELETE FROM async_job WHERE id = $1")
+            .bind(&id)
+            .execute(&jobs.pool)
+            .await
+            .expect("clean up the test row");
     }
 
     #[tokio::test]

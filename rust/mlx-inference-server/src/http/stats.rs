@@ -18,6 +18,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
+use crate::jobs::Jobs;
 use crate::metrics::{METRICS_CONTENT_TYPE, Metrics};
 use crate::stats::{Stats, UsageRecord};
 use crate::worker::{Worker, WorkerSnapshot};
@@ -29,6 +30,8 @@ struct StatsState {
     default_model: Option<String>,
     /// Live worker for `/metrics` idle gauges; `None` renders defaults.
     worker: Option<Arc<dyn Worker>>,
+    /// The async-job subsystem, when this host has jobs; adds the job families.
+    jobs: Option<Arc<Jobs>>,
 }
 
 /// `GET /v1/stats` body: the ring, oldest first, plus the default model id
@@ -56,6 +59,7 @@ pub fn stats_routes(
         metrics,
         default_model,
         worker: None,
+        jobs: None,
     };
 
     Router::new()
@@ -69,12 +73,17 @@ pub fn stats_routes(
 /// the JWT middleware only: it carries no API-key dependency, while
 /// `/v1/stats` does. Two constructors keep that difference at the call site
 /// instead of hiding it behind a path check.
-pub fn metrics_only_routes(metrics: Arc<Metrics>, worker: Option<Arc<dyn Worker>>) -> Router {
+pub fn metrics_only_routes(
+    metrics: Arc<Metrics>,
+    worker: Option<Arc<dyn Worker>>,
+    jobs: Option<Arc<Jobs>>,
+) -> Router {
     let state = StatsState {
         stats: Arc::new(Stats::new()),
         metrics,
         default_model: None,
         worker,
+        jobs,
     };
 
     Router::new()
@@ -95,7 +104,11 @@ async fn metrics_endpoint(State(state): State<StatsState>) -> Response {
         .as_ref()
         .map(|worker| worker.snapshot())
         .unwrap_or_else(WorkerSnapshot::default);
-    let mut response = state.metrics.render_with(&snapshot).into_response();
+    let job_snapshot = state.jobs.as_ref().map(|jobs| jobs.metrics().snapshot());
+    let mut response = state
+        .metrics
+        .render_with_jobs(&snapshot, job_snapshot.as_deref())
+        .into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(METRICS_CONTENT_TYPE),
