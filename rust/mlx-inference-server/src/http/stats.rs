@@ -105,9 +105,13 @@ async fn metrics_endpoint(State(state): State<StatsState>) -> Response {
         .map(|worker| worker.snapshot())
         .unwrap_or_else(WorkerSnapshot::default);
     let job_snapshot = state.jobs.as_ref().map(|jobs| jobs.metrics().snapshot());
+    let lock_snapshot = state
+        .worker
+        .as_ref()
+        .and_then(|worker| worker.gpu_lock_snapshot());
     let mut response = state
         .metrics
-        .render_with_jobs(&snapshot, job_snapshot.as_deref())
+        .render_full(&snapshot, job_snapshot.as_deref(), lock_snapshot.as_ref())
         .into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

@@ -509,6 +509,12 @@ pub trait Worker: Send + Sync {
     fn snapshot(&self) -> WorkerSnapshot {
         WorkerSnapshot::default()
     }
+    /// Cross-process GPU-lock wait/timeout counters for `/metrics`. `None`
+    /// when this worker holds no enabled lock (unset `GPU_LOCK_FILE`), so a
+    /// host without a shared lock keeps the golden `/metrics` body.
+    fn gpu_lock_snapshot(&self) -> Option<crate::gpu_lock::GpuLockSnapshot> {
+        None
+    }
     /// Hold this worker's in-flight accounting until the returned guard drops.
     ///
     /// A worker with an idle lifecycle (front-side idle park) returns a guard
@@ -608,6 +614,10 @@ impl Worker for GpuLockedWorker {
 
     fn snapshot(&self) -> WorkerSnapshot {
         self.inner.snapshot()
+    }
+
+    fn gpu_lock_snapshot(&self) -> Option<crate::gpu_lock::GpuLockSnapshot> {
+        self.lock.snapshot()
     }
 }
 
