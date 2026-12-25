@@ -391,6 +391,11 @@ impl LicenceGate {
         let Some(tenant_id) = record.tenant_id.clone().filter(|id| !id.trim().is_empty()) else {
             return Err(unavailable("the licence names no tenant"));
         };
+        if let Some(claimed) = claimed_tenant(headers)
+            && !claimed.eq_ignore_ascii_case(tenant_id.trim())
+        {
+            return Err(tenant_mismatch());
+        }
         let now = now_epoch();
         if self.self_entitling(&record, &tenant_id, now) {
             return Ok(Identity {
@@ -665,6 +670,19 @@ fn refused(state: &str) -> Response {
     error.into_response()
 }
 
+/// 403 — the request's bare `X-Tenant-Id` header names a tenant other than the
+/// one the presented licence belongs to. The licence is the credential; a bare
+/// header is a claim that may only repeat it (the estate standard: strata,
+/// asr, media_discovery, artifact_service).
+fn tenant_mismatch() -> Response {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "X-Tenant-Id names a different tenant than the licence it accompanies",
+    )
+    .with_code("tenant_mismatch")
+    .into_response()
+}
+
 /// 503 — WE could not check. Retryable, and never a statement about the tenant.
 fn unavailable(reason: &str) -> Response {
     tracing::warn!(reason, "licence gate could not establish entitlement");
@@ -679,6 +697,17 @@ fn unavailable(reason: &str) -> Response {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
+}
+
+/// The tenant named by a bare `X-Tenant-Id` header — a claim beside the
+/// credential, never a credential itself. An east-west `Bearer <token>` in the
+/// same header is the licence token (`presented_token`), not a claim.
+fn claimed_tenant(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-tenant-id")?.to_str().ok()?.trim();
+    if raw.is_empty() || bearer(raw).is_some() {
+        return None;
+    }
+    Some(raw.to_owned())
 }
 
 /// The licence token on a request: `X-Tenant-Id: Bearer <token>` first (the
@@ -778,6 +807,20 @@ mod tests {
         let mut future = record(true, "t1", "speech", None);
         future.starts_at = Some("2026-12-01T00:00:00Z".to_owned());
         assert!(!future.is_live(now));
+    }
+
+    #[test]
+    fn a_bearer_value_in_x_tenant_id_is_a_credential_not_a_claim() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(claimed_tenant(&headers), None);
+        headers.insert("x-tenant-id", "Bearer tok-a".parse().unwrap());
+        assert_eq!(claimed_tenant(&headers), None);
+        headers.insert("x-tenant-id", "tenant-b ".parse().unwrap());
+        assert_eq!(claimed_tenant(&headers).as_deref(), Some("tenant-b"));
+        headers.insert(header::AUTHORIZATION, "Bearer tok-a".parse().unwrap());
+        assert_eq!(claimed_tenant(&headers).as_deref(), Some("tenant-b"));
+        headers.insert("x-tenant-id", " ".parse().unwrap());
+        assert_eq!(claimed_tenant(&headers), None);
     }
 
     #[test]

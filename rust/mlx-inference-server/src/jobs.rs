@@ -557,6 +557,19 @@ pub fn start(app: AppState) {
     });
 }
 
+/// Refuse the job surface on a host where the licence gate is not armed:
+/// every job row is scoped to the licence's tenant, and only the armed gate
+/// can prove one. Unarmed, a job would be written with an empty tenant and
+/// read back by any caller — the hole mlx-inference-server#32 closed. Fail
+/// closed instead.
+fn unarmed_host() -> Response {
+    ApiError::service_unavailable(
+        "async jobs require the licence gate (W2V_LICENSE_GATE_ENABLED) on this host",
+    )
+    .with_code("license_unavailable")
+    .into_response()
+}
+
 /// `POST /v1/jobs` — queue one job. Body: `{"kind": "<kind>", "input": {...}}`.
 ///
 /// The licence gate runs before the row is written: an entitled caller's
@@ -568,6 +581,9 @@ pub async fn create(State(app): State<AppState>, headers: HeaderMap, body: Bytes
             .with_code("jobs_not_configured")
             .into_response();
     };
+    if !app.licence.enabled() {
+        return unarmed_host();
+    }
     let identity = match app.licence.authorise(&headers).await {
         Ok(identity) => identity,
         Err(refusal) => return refusal,
@@ -626,6 +642,9 @@ pub async fn get(
             .with_code("jobs_not_configured")
             .into_response();
     };
+    if !app.licence.enabled() {
+        return unarmed_host();
+    }
     let identity = match app.licence.authorise(&headers).await {
         Ok(identity) => identity,
         Err(refusal) => return refusal,
@@ -652,6 +671,9 @@ pub async fn cancel(
             .with_code("jobs_not_configured")
             .into_response();
     };
+    if !app.licence.enabled() {
+        return unarmed_host();
+    }
     let identity = match app.licence.authorise(&headers).await {
         Ok(identity) => identity,
         Err(refusal) => return refusal,
@@ -891,6 +913,18 @@ mod tests {
         headers
     }
 
+    /// The edge shape: the licence credential in `Authorization` beside a bare
+    /// `X-Tenant-Id` tenant claim (ext-authz injects it from the same licence).
+    fn claimed_headers(token: &str, claim: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header value"),
+        );
+        headers.insert("x-tenant-id", claim.parse().expect("header value"));
+        headers
+    }
+
     /// A licence introspection stub that maps each token to a tenant.
     async fn licence_stub() -> String {
         let app = axum::Router::new().route(
@@ -1027,6 +1061,31 @@ mod tests {
             "an anonymous read is refused on an armed host"
         );
 
+        // A bare X-Tenant-Id header is a claim, not a credential: beside the
+        // credential it may only repeat the licence's own tenant.
+        let claimed_other = claimed_headers("tok-a", "tenant-b");
+        let (status, body) = call(get(State(state.clone()), claimed_other, Path(id.clone()))).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a bare claim naming another tenant is refused: {body}"
+        );
+        assert!(
+            body["error"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("tenant_mismatch"),
+            "the refusal names tenant_mismatch: {body}"
+        );
+        let claimed_own = claimed_headers("tok-a", "tenant-a");
+        let (status, view) = call(get(State(state.clone()), claimed_own, Path(id.clone()))).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a bare claim repeating the licence's tenant is admitted: {view}"
+        );
+        assert_eq!(view["id"], id);
+
         let (status, view) = call(cancel(
             State(state.clone()),
             licence_headers("tok-a"),
@@ -1038,7 +1097,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unarmed_host_keeps_the_job_round_trip() {
+    async fn an_unarmed_host_refuses_every_job_route() {
         let Some(jobs) = test_jobs().await else {
             return;
         };
@@ -1056,20 +1115,43 @@ mod tests {
         state.jobs = Some(Arc::new(jobs));
         let body = Bytes::from_static(br#"{"kind":"speech","input":{"text":"hello"}}"#);
 
-        let (status, created) = call(create(State(state.clone()), HeaderMap::new(), body)).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
-        let id = created["id"].as_str().expect("the job id").to_owned();
-
-        let (status, view) = call(get(
+        // The gate is off, so no licence — and therefore no tenant — can be
+        // proven: the job surface fails closed instead of writing a row with
+        // tenant "" that every caller could read.
+        let (status, refused) = call(create(State(state.clone()), HeaderMap::new(), body)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an unarmed host refuses job creation: {refused}"
+        );
+        let (status, _) = call(get(
             State(state.clone()),
-            HeaderMap::new(),
-            Path(id.clone()),
+            licence_headers("tok-a"),
+            Path("00000000-0000-0000-0000-000000000000".to_owned()),
         ))
         .await;
-        assert_eq!(status, StatusCode::OK, "{view}");
-        let (status, view) = call(cancel(State(state.clone()), HeaderMap::new(), Path(id))).await;
-        assert_eq!(status, StatusCode::OK, "{view}");
-        assert_eq!(view["status"], "cancelled");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an unarmed host refuses job reads"
+        );
+        let (status, _) = call(cancel(
+            State(state.clone()),
+            licence_headers("tok-a"),
+            Path("00000000-0000-0000-0000-000000000000".to_owned()),
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an unarmed host refuses job cancels"
+        );
+        let pool = &state.jobs.as_ref().expect("jobs").pool;
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM async_job WHERE tenant_id = ''")
+            .fetch_one(pool)
+            .await
+            .expect("count empty-tenant rows");
+        assert_eq!(rows, 0, "an unarmed host never writes an ownerless row");
     }
 
     #[tokio::test]
