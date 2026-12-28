@@ -5,6 +5,16 @@
 # answered active:false, reason:"token_invalid". It is not a live credential, and
 # the history is public, so there is nothing left to rotate or un-publish.
 # Scoped to these three commits: any new licences token is still caught.
-201ca27527d5601796fd550c98206b95b7b2bd0f:tests/integration/conftest.py:nonagentic-licenses-token:14
-3afa33697016ffda2b254a32b0a50aad2af61c10:tests/integration/conftest.py:nonagentic-licenses-token:17
-25c48f292f0759e374a444b30a5ccf0e703e60e8:tests/integration/conftest.py:nonagentic-licenses-token:14
+#
+# betterleaks 2.0.3 accepts only bare SHA-256 value fingerprints
+# (`printf '%s' '<value>' | betterleaks fingerprint`); v1 `commit:file:rule:line`
+# location entries are not accepted by v2. The v1 entries below are retained as
+# comments because they cannot be converted: the commits they name are absent
+# from this clone's squashed public history and are not retrievable from GitHub,
+# so the matched value bytes are unavailable to fingerprint. The tracked-files
+# scan is clean without them (the file was deleted before the squashed history).
+#
+# v1 originals (unconverted):
+# 201ca27527d5601796fd550c98206b95b7b2bd0f:tests/integration/conftest.py:nonagentic-licenses-token:14
+# 3afa33697016ffda2b254a32b0a50aad2af61c10:tests/integration/conftest.py:nonagentic-licenses-token:17
+# 25c48f292f0759e374a444b30a5ccf0e703e60e8:tests/integration/conftest.py:nonagentic-licenses-token:14
