@@ -32,7 +32,7 @@ sqlx = { version = "=0.9.1", default-features = false, features = [
 ] }
 subtle = "=2.6.1"
 tempfile = "=3.27.0"
-tokio = { version = "=1.54.2", features = ["full"] }
+tokio = { version = "=1.55.0", features = ["full"] }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tokio-util = { version = "=0.7.20", features = ["codec"] }
 tower = { version = "=0.5.3", features = ["util"] }
@@ -41,7 +41,7 @@ tracing = "=0.1.45"
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "json"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [dev-dependencies]
 http-body-util = "=0.1.5"
