@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use mlx_inference_server::capability::Capability;
 use mlx_inference_server::config::Config;
-use mlx_inference_server::gpu_lock::GpuLock;
+use mlx_inference_server::gpu_lock::{GpuLock, GpuPriority};
 use mlx_inference_server::http::{AppState, router};
 use mlx_inference_server::worker::mlxcel::{MlxcelConfig, MlxcelWorker};
 use mlx_inference_server::worker::{
@@ -394,6 +394,7 @@ async fn a_forward_request_wakes_a_parked_child() {
             EngineRequest {
                 content_type: Some("application/json".to_owned()),
                 body: axum::body::Bytes::from_static(br#"{"prompt":"a cat"}"#),
+                priority: GpuPriority::Normal,
             },
         )
         .await

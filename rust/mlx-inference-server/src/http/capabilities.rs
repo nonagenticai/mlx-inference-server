@@ -23,6 +23,7 @@ use axum::routing::post;
 use crate::auth::{ApiKey, api_key_layer};
 use crate::capability::Capability;
 use crate::error::ApiError;
+use crate::gpu_lock::GpuPriority;
 use crate::worker::{EngineRequest, EngineResponse, WorkerError};
 
 use super::AppState;
@@ -53,11 +54,15 @@ pub fn capability_routes(state: &AppState) -> Router {
         match capability {
             Capability::Embedding => {
                 mounted += 1;
-                routes = routes.route("/v1/embeddings", post(embeddings));
+                routes = routes
+                    .route("/v1/embeddings", post(embeddings))
+                    .route("/interactive/v1/embeddings", post(interactive_embeddings));
             }
             Capability::Rerank => {
                 mounted += 1;
-                routes = routes.route("/v1/rerank", post(rerank));
+                routes = routes
+                    .route("/v1/rerank", post(rerank))
+                    .route("/interactive/v1/rerank", post(interactive_rerank));
             }
             // The image route carries its own request shape (a diffused render is
             // minutes, not milliseconds) but the same 8 MiB body budget: the
@@ -111,7 +116,34 @@ pub fn capability_routes(state: &AppState) -> Router {
 
 /// `POST /v1/embeddings` — forwarded to the engine.
 pub async fn embeddings(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    forward(app, Capability::Embedding, headers, body).await
+    forward(
+        app,
+        Capability::Embedding,
+        GpuPriority::Normal,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// `POST /interactive/v1/embeddings` — [`embeddings`], ahead of queued normal
+/// requests for the GPU lock.
+///
+/// A path rather than a header, so a client selects it with its base URL and
+/// needs no code change.
+pub async fn interactive_embeddings(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward(
+        app,
+        Capability::Embedding,
+        GpuPriority::Interactive,
+        headers,
+        body,
+    )
+    .await
 }
 
 /// `POST /v1/rerank` — forwarded to the engine.
@@ -120,7 +152,24 @@ pub async fn embeddings(State(app): State<AppState>, headers: HeaderMap, body: B
 /// service imported is deliberately *not* mounted: one version namespace per
 /// service, and callers move to this path instead.
 pub async fn rerank(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    forward(app, Capability::Rerank, headers, body).await
+    forward(app, Capability::Rerank, GpuPriority::Normal, headers, body).await
+}
+
+/// `POST /interactive/v1/rerank` — [`rerank`], ahead of queued normal requests
+/// for the GPU lock.
+pub async fn interactive_rerank(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward(
+        app,
+        Capability::Rerank,
+        GpuPriority::Interactive,
+        headers,
+        body,
+    )
+    .await
 }
 
 /// `POST /v1/images/generations` — forwarded to the engine.
@@ -134,12 +183,13 @@ pub async fn image_generations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    forward(app, Capability::Image, headers, body).await
+    forward(app, Capability::Image, GpuPriority::Normal, headers, body).await
 }
 
 async fn forward(
     app: AppState,
     capability: Capability,
+    priority: GpuPriority,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -149,6 +199,7 @@ async fn forward(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
         body,
+        priority,
     };
     match app.worker.forward(capability, request).await {
         Ok(response) => engine_response(response),
@@ -296,6 +347,85 @@ mod tests {
         let router = app(vec![Capability::Embedding], 200);
         let (status, _) = status_of(router, "/v1/rerank").await;
         assert_eq!(status, 404, "a route the engine cannot answer is absent");
+    }
+
+    /// Answers with the priority it was called at.
+    struct PriorityEcho;
+
+    #[async_trait::async_trait]
+    impl Worker for PriorityEcho {
+        async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+            Ok(Vec::new())
+        }
+        async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+            Err(WorkerError::Unavailable("not a chat worker".to_owned()))
+        }
+        fn capabilities(&self) -> &[Capability] {
+            &[Capability::Embedding, Capability::Rerank]
+        }
+        async fn ping(&self) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn status(&self) -> crate::worker::WorkerStatus {
+            crate::worker::WorkerStatus::Up
+        }
+        async fn forward(
+            &self,
+            capability: Capability,
+            request: EngineRequest,
+        ) -> Result<EngineResponse, WorkerError> {
+            Ok(EngineResponse {
+                status: 200,
+                content_type: None,
+                body: Bytes::from(format!("{capability:?} {:?}", request.priority)),
+            })
+        }
+    }
+
+    /// GPUPRIO-3: only the interactive routes ask for the interactive place in
+    /// the queue, and they carry the same API key check.
+    #[tokio::test]
+    async fn interactive_routes_forward_at_interactive_priority_behind_the_api_key() {
+        let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
+        config.auth_enabled = false;
+        config.api_key = Some("test-key".to_owned());
+        let router = crate::http::router(AppState::new(config, Arc::new(PriorityEcho)));
+
+        for (path, expected) in [
+            ("/v1/embeddings", "Embedding Normal"),
+            ("/interactive/v1/embeddings", "Embedding Interactive"),
+            ("/v1/rerank", "Rerank Normal"),
+            ("/interactive/v1/rerank", "Rerank Interactive"),
+        ] {
+            let request = || {
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+            };
+            let refused = router
+                .clone()
+                .oneshot(request().body(Body::from("{}")).expect("request"))
+                .await
+                .expect("response");
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+            let response = router
+                .clone()
+                .oneshot(
+                    request()
+                        .header(header::AUTHORIZATION, "Bearer test-key")
+                        .body(Body::from("{}"))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            assert_eq!(body, Bytes::from(expected), "{path}");
+        }
     }
 
     #[tokio::test]

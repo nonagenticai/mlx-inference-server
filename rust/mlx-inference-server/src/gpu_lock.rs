@@ -19,10 +19,16 @@
 //! carries `Retry-After: 30` (a timed-out speech request returns a 504 for the
 //! overall `TTS_REQUEST_TIMEOUT_SECS` budget instead). A cancelled/timed-out
 //! generation stream holds its guard until its background task has stopped.
+//!
+//! Waiters inside one process have two priorities ([`GpuPriority`]). While an
+//! interactive request waits, normal requests leave a released lock to it. The
+//! running holder is never interrupted, and other processes on the host compete
+//! for the file as before.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -113,12 +119,41 @@ impl GpuLockMetrics {
     }
 }
 
+/// Order in which this process's waiters take a released GPU lock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GpuPriority {
+    /// Batch and default traffic.
+    #[default]
+    Normal,
+    /// A caller with a short answer budget: goes ahead of every waiting
+    /// [`GpuPriority::Normal`] request.
+    Interactive,
+}
+
+/// Counts one waiting interactive request until it acquires, times out or is
+/// cancelled (its future dropped).
+struct InteractiveTicket<'a>(&'a AtomicUsize);
+
+impl<'a> InteractiveTicket<'a> {
+    fn new(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::SeqCst);
+        Self(waiting)
+    }
+}
+
+impl Drop for InteractiveTicket<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A host-wide advisory GPU lock, optionally disabled.
 #[derive(Debug, Clone)]
 pub struct GpuLock {
     path: Option<PathBuf>,
     wait: Duration,
     metrics: Arc<GpuLockMetrics>,
+    interactive_waiting: Arc<AtomicUsize>,
 }
 
 impl GpuLock {
@@ -128,6 +163,7 @@ impl GpuLock {
             path: None,
             wait: Duration::ZERO,
             metrics: Arc::new(GpuLockMetrics::default()),
+            interactive_waiting: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -137,6 +173,7 @@ impl GpuLock {
             path: Some(path.into()),
             wait,
             metrics: Arc::new(GpuLockMetrics::default()),
+            interactive_waiting: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -171,6 +208,7 @@ impl GpuLock {
             path,
             wait: Duration::from_secs(wait_secs),
             metrics: Arc::new(GpuLockMetrics::default()),
+            interactive_waiting: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -197,13 +235,31 @@ impl GpuLock {
     /// should proceed without it; `Ok(Some(guard))` holds the lock until the
     /// guard is dropped. A `GpuLockTimeout` is the bounded wait expiring.
     pub async fn acquire(&self) -> Result<Option<GpuLockGuard>, GpuLockTimeout> {
+        self.acquire_with(GpuPriority::Normal).await
+    }
+
+    /// [`Self::acquire`] at `priority`. A normal request does not try the lock
+    /// while an interactive one waits; its own bounded wait keeps running.
+    pub async fn acquire_with(
+        &self,
+        priority: GpuPriority,
+    ) -> Result<Option<GpuLockGuard>, GpuLockTimeout> {
         let Some(path) = &self.path else {
             return Ok(None);
         };
+        let _ticket = (priority == GpuPriority::Interactive)
+            .then(|| InteractiveTicket::new(&self.interactive_waiting));
         let started = Instant::now();
         let deadline = started + self.wait;
         loop {
-            match open_and_try_lock(path) {
+            let yields = priority == GpuPriority::Normal
+                && self.interactive_waiting.load(Ordering::SeqCst) > 0;
+            let attempt = if yields {
+                Ok(None)
+            } else {
+                open_and_try_lock(path)
+            };
+            match attempt {
                 Ok(Some(file)) => {
                     self.metrics.record_wait(started.elapsed());
                     debug!(path = %path.display(), "acquired cross-process GPU lock");
@@ -368,6 +424,67 @@ mod tests {
         drop(guard);
         let acquired = waiter.await.expect("join").expect("eventually acquired");
         assert!(acquired.is_some());
+    }
+
+    /// GPUPRIO-1: normal waiters queue first, the interactive one arrives last
+    /// and is still served first.
+    #[tokio::test]
+    async fn an_interactive_waiter_goes_ahead_of_waiting_normal_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = GpuLock::new(dir.path().join("gpu.lock"), Duration::from_secs(10));
+        let held = lock.acquire().await.expect("acquires").expect("guard");
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let mut waiters = Vec::new();
+        for priority in [
+            GpuPriority::Normal,
+            GpuPriority::Normal,
+            GpuPriority::Normal,
+            GpuPriority::Interactive,
+        ] {
+            let (lock, order) = (lock.clone(), Arc::clone(&order));
+            waiters.push(tokio::spawn(async move {
+                let guard = lock.acquire_with(priority).await.expect("acquires");
+                order.lock().expect("order").push(priority);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(guard);
+            }));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        drop(held);
+        for waiter in waiters {
+            waiter.await.expect("join");
+        }
+
+        let order = order.lock().expect("order");
+        assert_eq!(order.len(), 4, "every request is served");
+        assert_eq!(order[0], GpuPriority::Interactive);
+    }
+
+    /// GPUPRIO-2: a waiting interactive request that times out or is cancelled
+    /// stops holding normal requests back.
+    #[tokio::test]
+    async fn an_interactive_waiter_that_gives_up_releases_normal_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gpu.lock");
+        let lock = GpuLock::new(&path, Duration::from_millis(80));
+        let held = lock.acquire().await.expect("acquires").expect("guard");
+
+        lock.acquire_with(GpuPriority::Interactive)
+            .await
+            .expect_err("timed out");
+        assert_eq!(lock.interactive_waiting.load(Ordering::SeqCst), 0);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(10),
+            lock.acquire_with(GpuPriority::Interactive),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the caller went away while waiting");
+        assert_eq!(lock.interactive_waiting.load(Ordering::SeqCst), 0);
+
+        drop(held);
+        assert!(lock.acquire().await.expect("normal acquires").is_some());
     }
 
     #[test]
