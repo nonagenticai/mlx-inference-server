@@ -113,6 +113,7 @@ capability the host does not name is a 404, not a route that fails later.
 |--------|------|-------------|
 | POST | `/v1/embeddings` | OpenAI-compatible embeddings, forwarded to the engine's own `--embedding-model` |
 | POST | `/v1/rerank` | Rerank, forwarded to `--reranker-model`. `relevance_score` is a **probability in `[0, 1]`**, the same contract `mlx_api` had — verified on the engine itself (relevant `0.9998`, partial `0.1948`, unrelated `0.000016`), so this server forwards it untouched |
+| POST | `/interactive/v1/embeddings`, `/interactive/v1/rerank` | The same two routes for a caller with a short answer budget: with `GPU_LOCK_FILE` set, they take a released lock before every waiting normal request of this process. They do not interrupt the request that is running |
 | POST | `/v1/audio/speech` | Speech synthesis, 24 kHz mono WAV; `voice` selects a voice of the served engine (Kokoro's 54 packs or Qwen3-TTS's preset speakers); `instruct`/`lang_code` pass through to engines that take them |
 | POST | `/api/tts/synthesize` | The legacy narration contract `tts_backend` served: SSML-free text in, WAV or base64 JSON out, with the loudness premaster and its headers; `voice_acting` is forwarded as the engine's `instruct` |
 | POST | `/v1/audio/transcriptions` | OpenAI-compatible transcription. Whisper support is fp16/f32 only, WAV only, greedy, and returns no timestamps — a quantized checkpoint will not load |

@@ -37,6 +37,7 @@ use serde_json::Value;
 
 use crate::capability::Capability;
 use crate::error::ApiError;
+use crate::gpu_lock::GpuPriority;
 use crate::worker::{EngineRequest, EngineResponse};
 
 use super::AppState;
@@ -259,6 +260,7 @@ pub(crate) fn speech_engine_request(
     Ok(EngineRequest {
         content_type: content_type.map(str::to_owned),
         body: Bytes::from(encoded),
+        priority: GpuPriority::Normal,
     })
 }
 
@@ -476,6 +478,7 @@ async fn call(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
         body,
+        priority: GpuPriority::Normal,
     };
     app.worker
         .forward(capability, request)

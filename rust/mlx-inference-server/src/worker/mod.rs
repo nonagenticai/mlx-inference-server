@@ -23,7 +23,7 @@ use tokio_stream::Stream;
 
 use crate::capability::Capability;
 use crate::error::{ApiError, UNAVAILABLE_RETRY_AFTER_SECS};
-use crate::gpu_lock::{GpuLock, GpuLockGuard};
+use crate::gpu_lock::{GpuLock, GpuLockGuard, GpuPriority};
 
 /// Idle-park lifecycle state of a worker that can stop and respawn its engine.
 ///
@@ -432,6 +432,8 @@ impl Stream for GenerateStream {
 pub struct EngineRequest {
     pub content_type: Option<String>,
     pub body: Bytes,
+    /// Place in the GPU-lock queue; never sent to the engine.
+    pub priority: GpuPriority,
 }
 
 /// The engine's answer, carried back to the client unaltered.
@@ -580,7 +582,7 @@ impl Worker for GpuLockedWorker {
         request: EngineRequest,
     ) -> Result<EngineResponse, WorkerError> {
         let _in_flight = self.inner.in_flight_guard();
-        let _guard = match self.lock.acquire().await {
+        let _guard = match self.lock.acquire_with(request.priority).await {
             Ok(guard) => guard,
             Err(err) => return Err(WorkerError::GpuBusy(err.to_string())),
         };
@@ -757,14 +759,16 @@ mod gpu_lock_tests {
                 Capability::Embedding,
                 EngineRequest {
                     content_type: None,
-                    body: Bytes::new()
+                    body: Bytes::new(),
+                    priority: GpuPriority::Normal,
                 }
             ),
             worker.forward(
                 Capability::Embedding,
                 EngineRequest {
                     content_type: None,
-                    body: Bytes::new()
+                    body: Bytes::new(),
+                    priority: GpuPriority::Normal,
                 }
             ),
         );
@@ -862,6 +866,7 @@ mod gpu_lock_tests {
         EngineRequest {
             content_type: None,
             body: Bytes::new(),
+            priority: GpuPriority::Normal,
         }
     }
 

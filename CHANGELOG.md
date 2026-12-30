@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `POST /interactive/v1/embeddings` and `POST /interactive/v1/rerank` go ahead of this process's
+  waiting normal requests for `GPU_LOCK_FILE`, so batch traffic no longer queues in front of a
+  caller with a short answer budget. `/v1/*` keeps its behaviour while no interactive request waits.
+
 - Idle observability: `/health` reports `worker_state` (`running|parking|parked|waking`),
   `parked` and the engine's cached `is_sleeping` (from the existing health monitor probes);
   `/metrics` appends `mlx_inference_worker_parked`, `mlx_inference_idle_parks_total`,
