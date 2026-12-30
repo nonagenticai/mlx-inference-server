@@ -178,8 +178,24 @@ pub async fn interactive_rerank(
 /// `seed`, `guidance`, `negative_prompt`, `n`, and `b64_json` responses. Nothing
 /// is re-modelled here, so a capability the engine gains later reaches callers
 /// without a change on this side.
+///
+/// The licence check runs first, as on `/v1/audio/speech`: a refused request
+/// must not wake the engine or cost a render.
 pub async fn image_generations(
     State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(refusal) = app.licence.authorise(&headers).await {
+        return refusal;
+    }
+    image_generations_after_auth(app, headers, body).await
+}
+
+/// The image work after the licence check. The job runner calls this directly:
+/// `POST /v1/jobs` checked the token when the job was submitted.
+pub(crate) async fn image_generations_after_auth(
+    app: AppState,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -448,6 +464,120 @@ mod tests {
         let router = app(vec![Capability::Image], 200);
         let (status, _) = status_of(router, "/v1/images/generations").await;
         assert_eq!(status, 200);
+    }
+
+    /// An image host with the licence gate armed. The licence service knows one
+    /// token, `good`; the helper also checks whether the engine was called.
+    async fn licensed_image_status(token: Option<&str>, engine_expected: bool) -> StatusCode {
+        struct ImageWorker(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Worker for ImageWorker {
+            async fn models(&self) -> Result<Vec<ModelRecord>, WorkerError> {
+                Ok(Vec::new())
+            }
+            async fn generate(&self, _req: GenerateRequest) -> Result<GenerateStream, WorkerError> {
+                Err(WorkerError::Unavailable("not a chat worker".to_owned()))
+            }
+            fn capabilities(&self) -> &[Capability] {
+                &[Capability::Image]
+            }
+            async fn ping(&self) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn status(&self) -> crate::worker::WorkerStatus {
+                crate::worker::WorkerStatus::Up
+            }
+            async fn forward(
+                &self,
+                _capability: Capability,
+                _request: EngineRequest,
+            ) -> Result<EngineResponse, WorkerError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(EngineResponse {
+                    status: 200,
+                    content_type: Some("application/json".to_owned()),
+                    body: Bytes::from_static(b"{}"),
+                })
+            }
+        }
+
+        let service = axum::Router::new().route(
+            "/license/introspect",
+            post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    axum::Json(if body["token"] == "good" {
+                        serde_json::json!({
+                            "active": true,
+                            "tenant_id": "tenant-a",
+                            "status": "active",
+                            "app": { "key": "speech" }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "active": false,
+                            "tenant_id": null,
+                            "reason": "token_not_found"
+                        })
+                    })
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the licence stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let mut config = Config::from_env(&std::collections::HashMap::new()).expect("defaults");
+        config.auth_enabled = false;
+        let worker = Arc::new(ImageWorker(std::sync::atomic::AtomicUsize::new(0)));
+        let mut state = AppState::new(config, worker.clone());
+        state.licence = Arc::new(crate::licence::LicenceGate::new(
+            crate::licence::LicenceConfig::for_test(
+                format!("http://{addr}/license/introspect"),
+                format!("http://{addr}/licenses/active"),
+            ),
+        ));
+
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = crate::http::router(state)
+            .oneshot(request.body(Body::from("{}")).expect("request"))
+            .await
+            .expect("response");
+        assert_eq!(
+            worker.0.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(engine_expected),
+            "engine calls"
+        );
+        response.status()
+    }
+
+    /// IMGAUTH-1.
+    #[tokio::test]
+    async fn an_image_request_without_a_token_is_a_401() {
+        let status = licensed_image_status(None, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// IMGAUTH-2.
+    #[tokio::test]
+    async fn an_image_request_with_an_unknown_token_is_a_401() {
+        let status = licensed_image_status(Some("bad"), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// IMGAUTH-3.
+    #[tokio::test]
+    async fn an_image_request_with_a_licensed_token_reaches_the_engine() {
+        let status = licensed_image_status(Some("good"), true).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// A worker that answers every speech request with silence and counts calls,

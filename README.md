@@ -330,7 +330,9 @@ The code in this repository is Apache-2.0 and needs no licence key to build, tes
 The inference server carries an **optional** entitlement gate: `W2V_LICENSE_GATE_ENABLED`
 absent means off. The estate's mini deployments arm it — a deployment decision, not a
 requirement of this code. Armed, it requires `W2V_LICENSES_URL`, introspects the caller's
-licence token, and answers `402` for expired or revoked tenants rather than serving them.
+licence token, and answers `401` for a missing or unrecognised token and `402` for expired or
+revoked tenants rather than serving them. It covers `/v1/audio/*`, `/api/tts/synthesize`,
+`/v1/ocr`, `/v1/images/generations` and `/v1/jobs`.
 
 ## License
 

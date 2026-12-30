@@ -27,7 +27,8 @@
 //!    never be read as a refusal.
 //!
 //! The verdict is an allowlist: `active` and `expiring_soon` pass; `none`,
-//! `expired` and `revoked` are 402 `license_<state>`; anything else — including
+//! `expired` and `revoked` are 402 `license_<state>`; a missing or unrecognised
+//! token is 401; anything else — including
 //! "we could not ask" — is 503 `license_unavailable` with `Retry-After`, because
 //! telling an entitled customer they have no licence is worse than asking them
 //! to retry.
@@ -366,7 +367,7 @@ impl LicenceGate {
 
     /// Decide whether `headers` may act as a caller of the gated surface.
     ///
-    /// `Ok(identity)` admits; `Err(response)` is the 402/503 to send.
+    /// `Ok(identity)` admits; `Err(response)` is the 401/402/403/503 to send.
     // The error variant is an already-built HTTP response, so a caller can return
     // it unchanged; boxing it would only move the allocation onto the deny path,
     // which is the one path that must stay cheap. Same call as `http::audio::call`.
@@ -379,9 +380,10 @@ impl LicenceGate {
             });
         }
         let Some(token) = presented_token(headers) else {
-            // Fail closed: an unauthenticated request can never be shown to be
-            // entitled, and 401 here would claim the *credential* was bad.
-            return Err(unavailable("no licence token on the request"));
+            return Err(unauthenticated(
+                "missing_token",
+                "A licence token is required",
+            ));
         };
 
         let record = match self.introspect_or_cached(&token).await {
@@ -389,6 +391,13 @@ impl LicenceGate {
             None => return Err(unavailable("the licence introspection call failed")),
         };
         let Some(tenant_id) = record.tenant_id.clone().filter(|id| !id.trim().is_empty()) else {
+            // The service answered and does not know this token.
+            if !record.active {
+                return Err(unauthenticated(
+                    "invalid_token",
+                    "The licence token was not recognised",
+                ));
+            }
             return Err(unavailable("the licence names no tenant"));
         };
         if let Some(claimed) = claimed_tenant(headers)
@@ -670,6 +679,18 @@ fn refused(state: &str) -> Response {
     error.into_response()
 }
 
+/// 401 — no licence token, or one the licence service does not recognise.
+fn unauthenticated(code: &str, message: &str) -> Response {
+    let mut response = ApiError::unauthorized(message)
+        .with_code(code)
+        .into_response();
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
 /// 403 — the request's bare `X-Tenant-Id` header names a tenant other than the
 /// one the presented licence belongs to. The licence is the credential; a bare
 /// header is a claim that may only repeat it (the estate standard: strata,
@@ -917,7 +938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_token_is_a_503_and_never_an_allow() {
+    async fn no_token_is_a_401_and_never_an_allow() {
         let gate = LicenceGate::new(LicenceConfig::for_test(
             "http://127.0.0.1:1/license/introspect".to_owned(),
             "http://127.0.0.1:1/licenses/active".to_owned(),
@@ -926,6 +947,21 @@ mod tests {
             .authorise(&HeaderMap::new())
             .await
             .expect_err("no credential");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+
+    /// IMGAUTH-6: a licence service that does not answer is an outage, not a bad token.
+    #[tokio::test]
+    async fn an_unreachable_licence_service_is_a_503() {
+        let gate = LicenceGate::new(LicenceConfig::for_test(
+            "http://127.0.0.1:1/license/introspect".to_owned(),
+            "http://127.0.0.1:1/licenses/active".to_owned(),
+        ));
+        let response = gate
+            .authorise(&headers_with("tok"))
+            .await
+            .expect_err("nothing answered");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
