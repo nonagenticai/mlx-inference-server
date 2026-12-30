@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- `POST /v1/images/generations` runs the licence gate on a host that arms it. A missing or
+  unrecognised licence token is now `401` on every gated route instead of
+  `503 license_unavailable`.
+
 ### Added
 
 - `POST /interactive/v1/embeddings` and `POST /interactive/v1/rerank` go ahead of this process's

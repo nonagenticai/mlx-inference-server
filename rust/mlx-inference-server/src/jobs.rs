@@ -595,8 +595,9 @@ async fn execute(
                 header::CONTENT_TYPE,
                 "application/json".parse().expect("static header"),
             );
-            capabilities::image_generations(
-                State(app.clone()),
+            // The token was checked when the job was submitted.
+            capabilities::image_generations_after_auth(
+                app.clone(),
                 headers,
                 Bytes::from(input.to_owned()),
             )
@@ -1006,6 +1007,7 @@ mod tests {
         assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     }
 
+    /// IMGAUTH-5: the armed gate is not asked again when an admitted job runs.
     #[tokio::test]
     async fn an_image_job_answers_with_the_json_content_type_on_the_engine() {
         let worker = Arc::new(SpeechWorker {
@@ -1094,7 +1096,13 @@ mod tests {
                 let tenant = match token {
                     "tok-a" => "tenant-a",
                     "tok-b" => "tenant-b",
-                    _ => "tenant-x",
+                    _ => {
+                        return axum::Json(json!({
+                            "active": false,
+                            "tenant_id": null,
+                            "reason": "token_not_found"
+                        }));
+                    }
                 };
                 axum::Json(json!({
                     "active": true,
@@ -1153,8 +1161,20 @@ mod tests {
         let (status, _) = call(create(State(state.clone()), HeaderMap::new(), body.clone())).await;
         assert_eq!(
             status,
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::UNAUTHORIZED,
             "an armed host refuses an anonymous create before any row is written"
+        );
+        // IMGAUTH-4: the job surface is one gate for every kind.
+        let (status, _) = call(create(
+            State(state.clone()),
+            licence_headers("tok-unknown"),
+            body.clone(),
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "an armed host refuses an unknown token"
         );
 
         let (status, created) = call(create(
@@ -1217,7 +1237,7 @@ mod tests {
         .await;
         assert_eq!(
             status,
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::UNAUTHORIZED,
             "an anonymous read is refused on an armed host"
         );
 
